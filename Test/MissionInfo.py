@@ -180,6 +180,8 @@ def main():
             job = telemetry.job
             events = telemetry.events
 
+
+
             # ==========================================
             # MEMORISATION DE LA MISSION
             # ==========================================
@@ -272,6 +274,7 @@ def main():
 
                 print("Nouvelles livraisons :", new_deliveries)
                 print("Total des livraisons :", history["total_deliveries"])
+
 
                 if new_deliveries > 1:
                     print(
