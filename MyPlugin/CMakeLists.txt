@@ -47,7 +47,7 @@ endif()
 #  YOU CAN EDIT BELOW
 # ======================================================================
 # Define the name and author of your plugin
-set(PLUGIN_NAME "ETS2ArchipelagoTelemetry")
+set(PLUGIN_NAME "ETS2Archipelago")
 set(RC_COMPANY "Track'n'Truck Devs")
 
 #  Source files that will be compiled into the plugin DLL.

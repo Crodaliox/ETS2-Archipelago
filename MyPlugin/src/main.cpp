@@ -4,12 +4,24 @@
 #include <SPF_Telemetry_API.h>
 #include <SPF_Logger_API.h>
 #include <SPF_Formatting_API.h>
+#include <SPF_Hooks_API.h>
 
 #include <cstring>
+#include <cstdint>
+#include <cstdio>
+#include <atomic>
 
 // ============================================================
 // CONFIGURATION
 // ============================================================
+
+static constexpr const char* QUICK_JOBS_SIGNATURE =
+"40 55 41 55 48 83 EC 48 "
+"4C 8B 81 88 00 00 00 "
+"4C 8B EA 48 8B E9 4D 85 C0";
+
+using QuickJobsInit_t = void(*)(void*, void*);
+
 // ============================================================
 // GLOBAL STATE
 // ============================================================
@@ -18,14 +30,19 @@ static const SPF_Core_API* g_coreAPI = nullptr;
 
 static SPF_Logger_API* g_loggerAPI = nullptr;
 static SPF_Formatting_API* g_formattingAPI = nullptr;
-
 static SPF_Logger_Handle* g_loggerHandle = nullptr;
 
 static SPF_Telemetry_Handle* g_telemetryHandle = nullptr;
 
-// Callback handles
 static SPF_Telemetry_Callback_Handle* g_truckCallback = nullptr;
 static SPF_Telemetry_Callback_Handle* g_gameplayCallback = nullptr;
+
+// Quick Jobs hook
+static QuickJobsInit_t o_QuickJobsInit = nullptr;
+static SPF_Hook_Handle* g_quickJobsInitHook = nullptr;
+
+// Compteur des appels au générateur Quick Jobs.
+static std::atomic<uint64_t> g_quickJobsCallCount{ 0 };
 
 // ============================================================
 // LOGGING
@@ -40,6 +57,404 @@ static void LogMessage(SPF_LogLevel level, const char* message)
 }
 
 // ============================================================
+// MEMORY READING
+// ============================================================
+
+static bool ReadMemoryInt64(
+    const SPF_Hooks_API* hooks,
+    uintptr_t address,
+    int64_t& value
+)
+{
+    if (!hooks ||
+        !hooks->Memory_IsValidAddress ||
+        !hooks->Memory_ReadInt64)
+    {
+        return false;
+    }
+
+    if (!hooks->Memory_IsValidAddress(address))
+        return false;
+
+    value = hooks->Memory_ReadInt64(address);
+    return true;
+}
+
+// ============================================================
+// QUICK JOBS - DETOUR (OBSERVATION ONLY)
+//
+// Hook positionné sur FUN_1407b93b0.
+//
+// Objectif :
+// - Observer les structures d'offres.
+// - Observer la configuration.
+// - Observer les collections de la structure parente.
+// - Ne modifier aucune donnée du jeu.
+// ============================================================
+
+static void Detour_QuickJobsInit(void* param1, void* param2)
+{
+    if (!o_QuickJobsInit)
+        return;
+
+    if (!param1 || !param2)
+    {
+        o_QuickJobsInit(param1, param2);
+        return;
+    }
+
+    const uint64_t callNumber =
+        g_quickJobsCallCount.fetch_add(1) + 1;
+
+    const SPF_Hooks_API* hooks =
+        g_coreAPI ? g_coreAPI->hooks : nullptr;
+
+    if (!hooks ||
+        !hooks->Memory_IsValidAddress ||
+        !hooks->Memory_ReadInt64)
+    {
+        o_QuickJobsInit(param1, param2);
+        return;
+    }
+
+    const uintptr_t p1 =
+        reinterpret_cast<uintptr_t>(param1);
+
+    const uintptr_t p2 =
+        reinterpret_cast<uintptr_t>(param2);
+
+    // ========================================================
+    // 1. STRUCTURE D'OFFRES : param1
+    // ========================================================
+
+    int64_t offersBefore = -1;
+    int64_t configValue = 0;
+    int64_t requestedRaw = -1;
+    int64_t structureTypeRaw = -1;
+    int64_t configResource = 0;
+
+    const bool validOffers =
+        ReadMemoryInt64(
+            hooks,
+            p1 + 0x88,
+            offersBefore
+        );
+
+    const bool validConfig =
+        ReadMemoryInt64(
+            hooks,
+            p1 + 0x10,
+            configValue
+        );
+
+    bool validRequested = false;
+    bool validConfigResource = false;
+
+    if (validConfig && configValue != 0)
+    {
+        const uintptr_t config =
+            static_cast<uintptr_t>(configValue);
+
+        validRequested =
+            ReadMemoryInt64(
+                hooks,
+                config + 0xC0,
+                requestedRaw
+            );
+
+        validConfigResource =
+            ReadMemoryInt64(
+                hooks,
+                config + 0x50,
+                configResource
+            );
+    }
+
+    const bool validStructureType =
+        ReadMemoryInt64(
+            hooks,
+            p1 + 0x70,
+            structureTypeRaw
+        );
+
+    // ========================================================
+    // 2. STRUCTURE PARENTE : param2
+    //
+    // D'après FUN_1404ab6d0 :
+    //
+    // Première collection :
+    //   param2 + 0x28 : tableau de pointeurs
+    //   param2 + 0x30 : nombre d'éléments
+    //
+    // Deuxième collection :
+    //   param2 + 0x1D68 : tableau de pointeurs
+    //   param2 + 0x1D70 : nombre d'éléments
+    // ========================================================
+
+    int64_t primaryArray = 0;
+    int64_t primaryCount = -1;
+
+    int64_t secondaryArray = 0;
+    int64_t secondaryCount = -1;
+
+    const bool validPrimaryArray =
+        ReadMemoryInt64(
+            hooks,
+            p2 + 0x28,
+            primaryArray
+        );
+
+    const bool validPrimaryCount =
+        ReadMemoryInt64(
+            hooks,
+            p2 + 0x30,
+            primaryCount
+        );
+
+    const bool validSecondaryArray =
+        ReadMemoryInt64(
+            hooks,
+            p2 + 0x1D68,
+            secondaryArray
+        );
+
+    const bool validSecondaryCount =
+        ReadMemoryInt64(
+            hooks,
+            p2 + 0x1D70,
+            secondaryCount
+        );
+
+    // ========================================================
+    // 3. LOG AVANT GENERATION
+    // ========================================================
+
+    char buffer[1024];
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+
+        "[QJ TRACE] BEFORE | "
+        "call=%llu | "
+        "param1=%p | "
+        "param2=%p | "
+        "config=%p | "
+        "offers=%lld | "
+        "requested=%u | "
+        "structureType=%d | "
+        "configResource=%p | "
+        "primaryArray=%016llX | "
+        "primaryCount=%lld | "
+        "secondaryArray=%016llX | "
+        "secondaryCount=%lld | "
+        "parentReadValid=%d%d%d%d",
+
+        static_cast<unsigned long long>(callNumber),
+
+        param1,
+        param2,
+
+        validConfig
+        ? reinterpret_cast<void*>(
+            static_cast<uintptr_t>(configValue))
+        : nullptr,
+
+        static_cast<long long>(
+            validOffers ? offersBefore : -1
+            ),
+
+        validRequested
+        ? static_cast<unsigned int>(
+            static_cast<uint32_t>(requestedRaw))
+        : 0,
+
+        validStructureType
+        ? static_cast<int32_t>(
+            static_cast<uint32_t>(structureTypeRaw))
+        : -1,
+
+        validConfigResource
+        ? reinterpret_cast<void*>(
+            static_cast<uintptr_t>(configResource))
+        : nullptr,
+
+        static_cast<unsigned long long>(
+            static_cast<uint64_t>(primaryArray)
+            ),
+
+        static_cast<long long>(primaryCount),
+
+        static_cast<unsigned long long>(
+            static_cast<uint64_t>(secondaryArray)
+            ),
+
+        static_cast<long long>(secondaryCount),
+
+        validPrimaryArray,
+        validPrimaryCount,
+        validSecondaryArray,
+        validSecondaryCount
+    );
+
+    LogMessage(SPF_LOG_INFO, buffer);
+
+    // ========================================================
+    // 4. APPEL DE LA FONCTION ORIGINALE
+    // ========================================================
+    //
+    // Aucune modification mémoire.
+    // La fonction originale est appelée exactement une fois.
+    // ========================================================
+
+    o_QuickJobsInit(param1, param2);
+
+    // ========================================================
+    // 5. LECTURE APRES GENERATION
+    // ========================================================
+
+    int64_t offersAfter = -1;
+
+    const bool validOffersAfter =
+        ReadMemoryInt64(
+            hooks,
+            p1 + 0x88,
+            offersAfter
+        );
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+
+        "[QJ TRACE] AFTER | "
+        "call=%llu | "
+        "param1=%p | "
+        "offers=%lld",
+
+        static_cast<unsigned long long>(callNumber),
+
+        param1,
+
+        static_cast<long long>(
+            validOffersAfter ? offersAfter : -1
+            )
+    );
+
+    LogMessage(SPF_LOG_INFO, buffer);
+}
+
+// ============================================================
+// QUICK JOBS - HOOK REGISTRATION
+// ============================================================
+
+static void RegisterQuickJobsHook(const SPF_Core_API* coreAPI)
+{
+    if (g_quickJobsInitHook)
+    {
+        LogMessage(
+            SPF_LOG_INFO,
+            "[QJ HOOK] Already registered"
+        );
+        return;
+    }
+
+    if (!coreAPI || !coreAPI->hooks)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[QJ HOOK] Hooks API unavailable"
+        );
+        return;
+    }
+
+    const SPF_Hooks_API* hooks = coreAPI->hooks;
+
+    if (!hooks->Hook_FindPattern || !hooks->Hook_Register)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[QJ HOOK] Missing API functions"
+        );
+        return;
+    }
+
+    uintptr_t match =
+        hooks->Hook_FindPattern(QUICK_JOBS_SIGNATURE);
+
+    if (match == 0)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[QJ HOOK] Signature not found"
+        );
+        return;
+    }
+
+    char buffer[256];
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "[QJ HOOK] Signature found at %p",
+        reinterpret_cast<void*>(match)
+    );
+
+    LogMessage(SPF_LOG_INFO, buffer);
+
+    if (hooks->Hook_GetFunctionStart)
+    {
+        uintptr_t functionStart =
+            hooks->Hook_GetFunctionStart(match);
+
+        if (functionStart != match)
+        {
+            LogMessage(
+                SPF_LOG_ERROR,
+                "[QJ HOOK] Signature does not point to function start"
+            );
+            return;
+        }
+    }
+
+    g_quickJobsInitHook = hooks->Hook_Register(
+        PLUGIN_NAME,
+        "QuickJobs_OfferGeneration",
+        "Quick Jobs - Offer Generation",
+        reinterpret_cast<void*>(&Detour_QuickJobsInit),
+        reinterpret_cast<void**>(&o_QuickJobsInit),
+        QUICK_JOBS_SIGNATURE,
+        true
+    );
+
+    if (!g_quickJobsInitHook)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[QJ HOOK] Registration failed"
+        );
+        return;
+    }
+
+    LogMessage(
+        SPF_LOG_INFO,
+        "[QJ HOOK] Registration successful"
+    );
+
+    if (hooks->Hook_IsInstalled)
+    {
+        const bool installed =
+            hooks->Hook_IsInstalled(g_quickJobsInitHook);
+
+        LogMessage(
+            SPF_LOG_INFO,
+            installed
+            ? "[QJ HOOK] Hook is installed"
+            : "[QJ HOOK] Hook is not installed yet"
+        );
+    }
+}
+
+// ============================================================
 // TELEMETRY CALLBACK: TRUCK DATA
 // ============================================================
 
@@ -48,14 +463,21 @@ static void OnTruckData(
     void* user_data
 )
 {
-    if (!data || !g_loggerAPI || !g_formattingAPI || !g_loggerHandle)
+    if (!data ||
+        !g_loggerAPI ||
+        !g_formattingAPI ||
+        !g_loggerHandle)
+    {
         return;
+    }
 
     char buffer[256];
 
-    // Speed is provided in meters per second
-    const double speedKmh = static_cast<double>(data->speed * 3.6f);
-    const double rpm = static_cast<double>(data->engine_rpm);
+    const double speedKmh =
+        static_cast<double>(data->speed * 3.6f);
+
+    const double rpm =
+        static_cast<double>(data->engine_rpm);
 
     g_formattingAPI->Fmt_Format(
         buffer,
@@ -65,7 +487,6 @@ static void OnTruckData(
         rpm
     );
 
-    // Avoid flooding the logs: maximum once per second
     g_loggerAPI->LogThrottled(
         g_loggerHandle,
         SPF_LOG_INFO,
@@ -88,8 +509,10 @@ static void OnGameplayEvent(
     if (!event_id || !data)
         return;
 
-    // We only want completed truck deliveries
     if (std::strcmp(event_id, "job.delivered") != 0)
+        return;
+
+    if (!g_formattingAPI)
         return;
 
     const auto& delivery = data->job_delivered;
@@ -139,10 +562,12 @@ static void BuildManifest(
 
     api->Info_SetDescriptionLiteral(
         handle,
-        "ETS2 Archipelago telemetry prototype."
+        "ETS2 Archipelago telemetry and Quick Jobs hook prototype."
     );
 
     api->Defaults_SetLogging(handle, "info", true);
+
+    api->Policy_AddRequiredHook(handle, "GameConsole");
 }
 
 // ============================================================
@@ -151,13 +576,18 @@ static void BuildManifest(
 
 static void OnLoad(const SPF_Load_API* loadAPI)
 {
-    if (!loadAPI || !loadAPI->logger || !loadAPI->formatting)
+    if (!loadAPI ||
+        !loadAPI->logger ||
+        !loadAPI->formatting)
+    {
         return;
+    }
 
     g_loggerAPI = loadAPI->logger;
     g_formattingAPI = loadAPI->formatting;
 
-    g_loggerHandle = g_loggerAPI->Log_GetContext(PLUGIN_NAME);
+    g_loggerHandle =
+        g_loggerAPI->Log_GetContext(PLUGIN_NAME);
 
     LogMessage(
         SPF_LOG_INFO,
@@ -167,7 +597,26 @@ static void OnLoad(const SPF_Load_API* loadAPI)
 
 static void OnActivated(const SPF_Core_API* coreAPI)
 {
-    if (!coreAPI || !coreAPI->telemetry)
+    if (!coreAPI)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "SPF Core API unavailable."
+        );
+        return;
+    }
+
+    g_coreAPI = coreAPI;
+
+    g_quickJobsCallCount.store(0);
+
+    RegisterQuickJobsHook(coreAPI);
+
+    // ========================================================
+    // INITIALISATION DE LA TELEMETRIE
+    // ========================================================
+
+    if (!coreAPI->telemetry)
     {
         LogMessage(
             SPF_LOG_ERROR,
@@ -176,11 +625,8 @@ static void OnActivated(const SPF_Core_API* coreAPI)
         return;
     }
 
-    g_coreAPI = coreAPI;
-
-    // Create our telemetry context
     g_telemetryHandle =
-        g_coreAPI->telemetry->Tel_GetContext(PLUGIN_NAME);
+        coreAPI->telemetry->Tel_GetContext(PLUGIN_NAME);
 
     if (!g_telemetryHandle)
     {
@@ -191,17 +637,15 @@ static void OnActivated(const SPF_Core_API* coreAPI)
         return;
     }
 
-    // Register truck data callback
     g_truckCallback =
-        g_coreAPI->telemetry->Tel_RegisterForTruckData(
+        coreAPI->telemetry->Tel_RegisterForTruckData(
             g_telemetryHandle,
             OnTruckData,
             nullptr
         );
 
-    // Register gameplay event callback
     g_gameplayCallback =
-        g_coreAPI->telemetry->Tel_RegisterForGameplayEvents(
+        coreAPI->telemetry->Tel_RegisterForGameplayEvents(
             g_telemetryHandle,
             OnGameplayEvent,
             nullptr
@@ -232,6 +676,10 @@ static void OnActivated(const SPF_Core_API* coreAPI)
     }
 }
 
+// ============================================================
+// PLUGIN UNLOAD
+// ============================================================
+
 static void OnUnload()
 {
     LogMessage(
@@ -239,12 +687,14 @@ static void OnUnload()
         "ETS2 Archipelago Telemetry unloaded."
     );
 
-    // SPF automatically cleans up callback subscriptions
-    // when the telemetry context is destroyed.
-
     g_truckCallback = nullptr;
     g_gameplayCallback = nullptr;
     g_telemetryHandle = nullptr;
+
+    g_quickJobsCallCount.store(0);
+
+    g_quickJobsInitHook = nullptr;
+    o_QuickJobsInit = nullptr;
 
     g_coreAPI = nullptr;
     g_loggerAPI = nullptr;
