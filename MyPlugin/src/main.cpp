@@ -15,10 +15,13 @@
 // CONFIGURATION
 // ============================================================
 
-static constexpr const char* QUICK_JOBS_SIGNATURE =
-"40 55 41 55 48 83 EC 48 "
-"4C 8B 81 88 00 00 00 "
-"4C 8B EA 48 8B E9 4D 85 C0";
+static constexpr const char* QUICK_JOBS_ROW_SIGNATURE =
+"48 89 74 24 10 57 "
+"48 81 EC 60 08 00 00 "
+"4C 8D 54 24 58 "
+"48 8B F2";
+
+using QuickJobsRowUpdate_t = void(*)(void*, uint64_t);
 
 using QuickJobsInit_t = void(*)(void*, void*);
 
@@ -36,13 +39,13 @@ static SPF_Telemetry_Handle* g_telemetryHandle = nullptr;
 
 static SPF_Telemetry_Callback_Handle* g_truckCallback = nullptr;
 static SPF_Telemetry_Callback_Handle* g_gameplayCallback = nullptr;
+static QuickJobsRowUpdate_t o_QuickJobsRowUpdate = nullptr;
+static SPF_Hook_Handle* g_quickJobsRowHook = nullptr;
 
-// Quick Jobs hook
-static QuickJobsInit_t o_QuickJobsInit = nullptr;
-static SPF_Hook_Handle* g_quickJobsInitHook = nullptr;
+// Activation uniquement après la première livraison.
+static std::atomic<bool> g_limitQuickJobsAfterTutorial{ false };
 
-// Compteur des appels au générateur Quick Jobs.
-static std::atomic<uint64_t> g_quickJobsCallCount{ 0 };
+static std::atomic<uint64_t> g_quickJobsRowCallCount{ 0 };
 
 // ============================================================
 // LOGGING
@@ -92,277 +95,105 @@ static bool ReadMemoryInt64(
 // - Ne modifier aucune donnée du jeu.
 // ============================================================
 
-static void Detour_QuickJobsInit(void* param1, void* param2)
+static void Detour_QuickJobsRowUpdate(
+    void* param1,
+    uint64_t param2
+)
 {
-    if (!o_QuickJobsInit)
+    if (!o_QuickJobsRowUpdate)
         return;
 
-    if (!param1 || !param2)
+    if (!param1)
     {
-        o_QuickJobsInit(param1, param2);
+        o_QuickJobsRowUpdate(param1, param2);
         return;
     }
 
-    const uint64_t callNumber =
-        g_quickJobsCallCount.fetch_add(1) + 1;
+    // Avant la livraison de la première mission :
+    // comportement original intégral.
+    if (!g_limitQuickJobsAfterTutorial.load())
+    {
+        o_QuickJobsRowUpdate(param1, param2);
+        return;
+    }
 
     const SPF_Hooks_API* hooks =
         g_coreAPI ? g_coreAPI->hooks : nullptr;
 
-    if (!hooks ||
-        !hooks->Memory_IsValidAddress ||
-        !hooks->Memory_ReadInt64)
+    const uintptr_t base =
+        reinterpret_cast<uintptr_t>(param1);
+
+    const uintptr_t countAddress = base + 0x2B0;
+
+    int64_t originalCount = -1;
+
+    if (!ReadMemoryInt64(
+        hooks,
+        countAddress,
+        originalCount
+    ))
     {
-        o_QuickJobsInit(param1, param2);
+        o_QuickJobsRowUpdate(param1, param2);
         return;
     }
 
-    const uintptr_t p1 =
-        reinterpret_cast<uintptr_t>(param1);
-
-    const uintptr_t p2 =
-        reinterpret_cast<uintptr_t>(param2);
-
-    // ========================================================
-    // 1. STRUCTURE D'OFFRES : param1
-    // ========================================================
-
-    int64_t offersBefore = -1;
-    int64_t configValue = 0;
-    int64_t requestedRaw = -1;
-    int64_t structureTypeRaw = -1;
-    int64_t configResource = 0;
-
-    const bool validOffers =
-        ReadMemoryInt64(
-            hooks,
-            p1 + 0x88,
-            offersBefore
-        );
-
-    const bool validConfig =
-        ReadMemoryInt64(
-            hooks,
-            p1 + 0x10,
-            configValue
-        );
-
-    bool validRequested = false;
-    bool validConfigResource = false;
-
-    if (validConfig && configValue != 0)
+    // Évite toute modification si le compteur
+    // n'est pas cohérent ou si la liste contient
+    // déjà une seule entrée.
+    if (originalCount <= 1 || originalCount > 1024)
     {
-        const uintptr_t config =
-            static_cast<uintptr_t>(configValue);
-
-        validRequested =
-            ReadMemoryInt64(
-                hooks,
-                config + 0xC0,
-                requestedRaw
-            );
-
-        validConfigResource =
-            ReadMemoryInt64(
-                hooks,
-                config + 0x50,
-                configResource
-            );
+        o_QuickJobsRowUpdate(param1, param2);
+        return;
     }
 
-    const bool validStructureType =
-        ReadMemoryInt64(
-            hooks,
-            p1 + 0x70,
-            structureTypeRaw
+    // Limitation temporaire à une entrée.
+    auto* countPointer =
+        reinterpret_cast<volatile int64_t*>(countAddress);
+
+    *countPointer = 1;
+
+    // Appel original avec le compteur temporairement limité.
+    o_QuickJobsRowUpdate(param1, param2);
+
+    // Restauration du compteur original.
+    *countPointer = originalCount;
+
+    // Logs limités pour éviter de saturer le journal.
+    const uint64_t call =
+        g_quickJobsRowCallCount.fetch_add(1) + 1;
+
+    if (call <= 20)
+    {
+        char buffer[256];
+
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[QJ ROW TEST] index=%llu | originalCount=%lld | temporaryCount=1 | restored",
+            static_cast<unsigned long long>(param2),
+            static_cast<long long>(originalCount)
         );
 
-    // ========================================================
-    // 2. STRUCTURE PARENTE : param2
-    //
-    // D'après FUN_1404ab6d0 :
-    //
-    // Première collection :
-    //   param2 + 0x28 : tableau de pointeurs
-    //   param2 + 0x30 : nombre d'éléments
-    //
-    // Deuxième collection :
-    //   param2 + 0x1D68 : tableau de pointeurs
-    //   param2 + 0x1D70 : nombre d'éléments
-    // ========================================================
-
-    int64_t primaryArray = 0;
-    int64_t primaryCount = -1;
-
-    int64_t secondaryArray = 0;
-    int64_t secondaryCount = -1;
-
-    const bool validPrimaryArray =
-        ReadMemoryInt64(
-            hooks,
-            p2 + 0x28,
-            primaryArray
-        );
-
-    const bool validPrimaryCount =
-        ReadMemoryInt64(
-            hooks,
-            p2 + 0x30,
-            primaryCount
-        );
-
-    const bool validSecondaryArray =
-        ReadMemoryInt64(
-            hooks,
-            p2 + 0x1D68,
-            secondaryArray
-        );
-
-    const bool validSecondaryCount =
-        ReadMemoryInt64(
-            hooks,
-            p2 + 0x1D70,
-            secondaryCount
-        );
-
-    // ========================================================
-    // 3. LOG AVANT GENERATION
-    // ========================================================
-
-    char buffer[1024];
-
-    std::snprintf(
-        buffer,
-        sizeof(buffer),
-
-        "[QJ TRACE] BEFORE | "
-        "call=%llu | "
-        "param1=%p | "
-        "param2=%p | "
-        "config=%p | "
-        "offers=%lld | "
-        "requested=%u | "
-        "structureType=%d | "
-        "configResource=%p | "
-        "primaryArray=%016llX | "
-        "primaryCount=%lld | "
-        "secondaryArray=%016llX | "
-        "secondaryCount=%lld | "
-        "parentReadValid=%d%d%d%d",
-
-        static_cast<unsigned long long>(callNumber),
-
-        param1,
-        param2,
-
-        validConfig
-        ? reinterpret_cast<void*>(
-            static_cast<uintptr_t>(configValue))
-        : nullptr,
-
-        static_cast<long long>(
-            validOffers ? offersBefore : -1
-            ),
-
-        validRequested
-        ? static_cast<unsigned int>(
-            static_cast<uint32_t>(requestedRaw))
-        : 0,
-
-        validStructureType
-        ? static_cast<int32_t>(
-            static_cast<uint32_t>(structureTypeRaw))
-        : -1,
-
-        validConfigResource
-        ? reinterpret_cast<void*>(
-            static_cast<uintptr_t>(configResource))
-        : nullptr,
-
-        static_cast<unsigned long long>(
-            static_cast<uint64_t>(primaryArray)
-            ),
-
-        static_cast<long long>(primaryCount),
-
-        static_cast<unsigned long long>(
-            static_cast<uint64_t>(secondaryArray)
-            ),
-
-        static_cast<long long>(secondaryCount),
-
-        validPrimaryArray,
-        validPrimaryCount,
-        validSecondaryArray,
-        validSecondaryCount
-    );
-
-    LogMessage(SPF_LOG_INFO, buffer);
-
-    // ========================================================
-    // 4. APPEL DE LA FONCTION ORIGINALE
-    // ========================================================
-    //
-    // Aucune modification mémoire.
-    // La fonction originale est appelée exactement une fois.
-    // ========================================================
-
-    o_QuickJobsInit(param1, param2);
-
-    // ========================================================
-    // 5. LECTURE APRES GENERATION
-    // ========================================================
-
-    int64_t offersAfter = -1;
-
-    const bool validOffersAfter =
-        ReadMemoryInt64(
-            hooks,
-            p1 + 0x88,
-            offersAfter
-        );
-
-    std::snprintf(
-        buffer,
-        sizeof(buffer),
-
-        "[QJ TRACE] AFTER | "
-        "call=%llu | "
-        "param1=%p | "
-        "offers=%lld",
-
-        static_cast<unsigned long long>(callNumber),
-
-        param1,
-
-        static_cast<long long>(
-            validOffersAfter ? offersAfter : -1
-            )
-    );
-
-    LogMessage(SPF_LOG_INFO, buffer);
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
 }
 
 // ============================================================
 // QUICK JOBS - HOOK REGISTRATION
 // ============================================================
 
-static void RegisterQuickJobsHook(const SPF_Core_API* coreAPI)
+static void RegisterQuickJobsRowHook(
+    const SPF_Core_API* coreAPI
+)
 {
-    if (g_quickJobsInitHook)
-    {
-        LogMessage(
-            SPF_LOG_INFO,
-            "[QJ HOOK] Already registered"
-        );
+    if (g_quickJobsRowHook)
         return;
-    }
 
     if (!coreAPI || !coreAPI->hooks)
     {
         LogMessage(
             SPF_LOG_ERROR,
-            "[QJ HOOK] Hooks API unavailable"
+            "[QJ ROW HOOK] Hooks API unavailable"
         );
         return;
     }
@@ -373,33 +204,22 @@ static void RegisterQuickJobsHook(const SPF_Core_API* coreAPI)
     {
         LogMessage(
             SPF_LOG_ERROR,
-            "[QJ HOOK] Missing API functions"
+            "[QJ ROW HOOK] Missing API functions"
         );
         return;
     }
 
     uintptr_t match =
-        hooks->Hook_FindPattern(QUICK_JOBS_SIGNATURE);
+        hooks->Hook_FindPattern(QUICK_JOBS_ROW_SIGNATURE);
 
     if (match == 0)
     {
         LogMessage(
             SPF_LOG_ERROR,
-            "[QJ HOOK] Signature not found"
+            "[QJ ROW HOOK] Signature not found"
         );
         return;
     }
-
-    char buffer[256];
-
-    std::snprintf(
-        buffer,
-        sizeof(buffer),
-        "[QJ HOOK] Signature found at %p",
-        reinterpret_cast<void*>(match)
-    );
-
-    LogMessage(SPF_LOG_INFO, buffer);
 
     if (hooks->Hook_GetFunctionStart)
     {
@@ -410,48 +230,28 @@ static void RegisterQuickJobsHook(const SPF_Core_API* coreAPI)
         {
             LogMessage(
                 SPF_LOG_ERROR,
-                "[QJ HOOK] Signature does not point to function start"
+                "[QJ ROW HOOK] Invalid function start"
             );
             return;
         }
     }
 
-    g_quickJobsInitHook = hooks->Hook_Register(
+    g_quickJobsRowHook = hooks->Hook_Register(
         PLUGIN_NAME,
-        "QuickJobs_OfferGeneration",
-        "Quick Jobs - Offer Generation",
-        reinterpret_cast<void*>(&Detour_QuickJobsInit),
-        reinterpret_cast<void**>(&o_QuickJobsInit),
-        QUICK_JOBS_SIGNATURE,
+        "QuickJobs_RowUpdate",
+        "Quick Jobs - Row Update",
+        reinterpret_cast<void*>(&Detour_QuickJobsRowUpdate),
+        reinterpret_cast<void**>(&o_QuickJobsRowUpdate),
+        QUICK_JOBS_ROW_SIGNATURE,
         true
     );
 
-    if (!g_quickJobsInitHook)
-    {
-        LogMessage(
-            SPF_LOG_ERROR,
-            "[QJ HOOK] Registration failed"
-        );
-        return;
-    }
-
     LogMessage(
         SPF_LOG_INFO,
-        "[QJ HOOK] Registration successful"
+        g_quickJobsRowHook
+        ? "[QJ ROW HOOK] Registration successful"
+        : "[QJ ROW HOOK] Registration failed"
     );
-
-    if (hooks->Hook_IsInstalled)
-    {
-        const bool installed =
-            hooks->Hook_IsInstalled(g_quickJobsInitHook);
-
-        LogMessage(
-            SPF_LOG_INFO,
-            installed
-            ? "[QJ HOOK] Hook is installed"
-            : "[QJ HOOK] Hook is not installed yet"
-        );
-    }
 }
 
 // ============================================================
@@ -516,6 +316,14 @@ static void OnGameplayEvent(
         return;
 
     const auto& delivery = data->job_delivered;
+
+    if (!g_limitQuickJobsAfterTutorial.exchange(true))
+    {
+        LogMessage(
+            SPF_LOG_INFO,
+            "[QJ ROW TEST] First delivery detected. Limiting Quick Jobs display to one row."
+        );
+    }
 
     char buffer[512];
 
@@ -608,9 +416,10 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
     g_coreAPI = coreAPI;
 
-    g_quickJobsCallCount.store(0);
+    g_limitQuickJobsAfterTutorial.store(false);
+    g_quickJobsRowCallCount.store(0);
 
-    RegisterQuickJobsHook(coreAPI);
+    RegisterQuickJobsRowHook(coreAPI);
 
     // ========================================================
     // INITIALISATION DE LA TELEMETRIE
@@ -691,10 +500,10 @@ static void OnUnload()
     g_gameplayCallback = nullptr;
     g_telemetryHandle = nullptr;
 
-    g_quickJobsCallCount.store(0);
+    g_limitQuickJobsAfterTutorial.store(false);
 
-    g_quickJobsInitHook = nullptr;
-    o_QuickJobsInit = nullptr;
+    g_quickJobsRowHook = nullptr;
+    o_QuickJobsRowUpdate = nullptr;
 
     g_coreAPI = nullptr;
     g_loggerAPI = nullptr;
