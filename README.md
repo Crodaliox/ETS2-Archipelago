@@ -18,7 +18,8 @@ and your finances.
 
 ## Items
 
-- Quick jobs
+- Single-Use Quick Jobs
+- Permanent Quick Jobs Line
 - truck dealer acess
 - Garage
 - Truck
