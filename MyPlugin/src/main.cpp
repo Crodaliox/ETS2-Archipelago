@@ -43,7 +43,7 @@ static QuickJobsRowUpdate_t o_QuickJobsRowUpdate = nullptr;
 static SPF_Hook_Handle* g_quickJobsRowHook = nullptr;
 
 // Activation uniquement après la première livraison.
-static std::atomic<bool> g_limitQuickJobsAfterTutorial{ false };
+static std::atomic<bool> g_limitQuickJobsAfterTutorial{ true };
 
 static std::atomic<uint64_t> g_quickJobsRowCallCount{ 0 };
 
@@ -321,7 +321,7 @@ static void OnGameplayEvent(
     {
         LogMessage(
             SPF_LOG_INFO,
-            "[QJ ROW TEST] First delivery detected. Limiting Quick Jobs display to one row."
+            "[QJ ROW TEST] Limiting Quick Jobs display to one row."
         );
     }
 
@@ -416,7 +416,12 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
     g_coreAPI = coreAPI;
 
-    g_limitQuickJobsAfterTutorial.store(false);
+    g_limitQuickJobsAfterTutorial.store(true);
+
+    LogMessage(
+        SPF_LOG_INFO,
+        "[QJ ROW TEST] Quick Jobs limitation enabled immediately"
+    );
     g_quickJobsRowCallCount.store(0);
 
     RegisterQuickJobsRowHook(coreAPI);
