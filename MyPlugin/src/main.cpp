@@ -23,7 +23,9 @@ static constexpr const char* QUICK_JOBS_ROW_SIGNATURE =
 
 using QuickJobsRowUpdate_t = void(*)(void*, uint64_t);
 
-using QuickJobsInit_t = void(*)(void*, void*);
+// Limites de sécurité du compteur.
+static constexpr int64_t MIN_QUICK_JOBS = 1;
+static constexpr int64_t MAX_QUICK_JOBS = 1024;
 
 // ============================================================
 // GLOBAL STATE
@@ -39,13 +41,22 @@ static SPF_Telemetry_Handle* g_telemetryHandle = nullptr;
 
 static SPF_Telemetry_Callback_Handle* g_truckCallback = nullptr;
 static SPF_Telemetry_Callback_Handle* g_gameplayCallback = nullptr;
+
 static QuickJobsRowUpdate_t o_QuickJobsRowUpdate = nullptr;
 static SPF_Hook_Handle* g_quickJobsRowHook = nullptr;
 
-// Activation uniquement après la première livraison.
-static std::atomic<bool> g_limitQuickJobsAfterTutorial{ true };
+// ============================================================
+// QUICK JOBS DISPLAY LIMIT
+// ============================================================
 
-static std::atomic<uint64_t> g_quickJobsRowCallCount{ 0 };
+// Nombre maximum de Quick Jobs affichés.
+// Valeur initiale : 1.
+//
+// Cette variable pourra être modifiée par le système
+// Archipelago lorsqu'un check sera validé.
+
+static std::atomic<int64_t> g_quickJobsDisplayLimit{ 1 };
+
 
 // ============================================================
 // LOGGING
@@ -57,6 +68,47 @@ static void LogMessage(SPF_LogLevel level, const char* message)
         return;
 
     g_loggerAPI->Log(g_loggerHandle, level, message);
+}
+
+// ============================================================
+// QUICK JOBS DISPLAY LIMIT - SETTER
+// ============================================================
+
+// Fonction centrale pour modifier le nombre de Quick Jobs.
+//
+// Exemple :
+// SetQuickJobsDisplayLimit(2);
+// SetQuickJobsDisplayLimit(3);
+//
+// Elle pourra être appelée ultérieurement lors de la réception
+// d'un check Archipelago.
+
+static void SetQuickJobsDisplayLimit(int64_t newLimit)
+{
+    // Sécurisation de la valeur.
+    if (newLimit < MIN_QUICK_JOBS)
+        newLimit = MIN_QUICK_JOBS;
+
+    if (newLimit > MAX_QUICK_JOBS)
+        newLimit = MAX_QUICK_JOBS;
+
+    const int64_t previousLimit =
+        g_quickJobsDisplayLimit.exchange(newLimit);
+
+    if (previousLimit != newLimit)
+    {
+        char buffer[256];
+
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[QJ LIMIT] Display limit changed: %lld -> %lld",
+            static_cast<long long>(previousLimit),
+            static_cast<long long>(newLimit)
+        );
+
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
 }
 
 // ============================================================
@@ -80,19 +132,20 @@ static bool ReadMemoryInt64(
         return false;
 
     value = hooks->Memory_ReadInt64(address);
+
     return true;
 }
 
 // ============================================================
-// QUICK JOBS - DETOUR (OBSERVATION ONLY)
+// QUICK JOBS - ROW UPDATE DETOUR
 //
-// Hook positionné sur FUN_1407b93b0.
+// Hook positionné sur FUN_140fc3a90.
 //
 // Objectif :
-// - Observer les structures d'offres.
-// - Observer la configuration.
-// - Observer les collections de la structure parente.
-// - Ne modifier aucune donnée du jeu.
+// - Lire le nombre réel d'entrées disponibles.
+// - Appliquer temporairement la limite d'affichage.
+// - Appeler la fonction originale.
+// - Restaurer le compteur original.
 // ============================================================
 
 static void Detour_QuickJobsRowUpdate(
@@ -109,19 +162,14 @@ static void Detour_QuickJobsRowUpdate(
         return;
     }
 
-    // Avant la livraison de la première mission :
-    // comportement original intégral.
-    if (!g_limitQuickJobsAfterTutorial.load())
-    {
-        o_QuickJobsRowUpdate(param1, param2);
-        return;
-    }
-
     const SPF_Hooks_API* hooks =
         g_coreAPI ? g_coreAPI->hooks : nullptr;
 
     const uintptr_t base =
         reinterpret_cast<uintptr_t>(param1);
+
+    // Nombre d'entrées dans la liste.
+    // Offset identifié : param1 + 0x2B0.
 
     const uintptr_t countAddress = base + 0x2B0;
 
@@ -137,45 +185,75 @@ static void Detour_QuickJobsRowUpdate(
         return;
     }
 
-    // Évite toute modification si le compteur
-    // n'est pas cohérent ou si la liste contient
-    // déjà une seule entrée.
-    if (originalCount <= 1 || originalCount > 1024)
+    // Vérification de cohérence du compteur.
+    if (originalCount < 0 ||
+        originalCount > MAX_QUICK_JOBS)
     {
         o_QuickJobsRowUpdate(param1, param2);
         return;
     }
 
-    // Limitation temporaire à une entrée.
+    // Récupération de la limite demandée.
+    int64_t requestedLimit =
+        g_quickJobsDisplayLimit.load();
+
+    // Sécurisation supplémentaire.
+    if (requestedLimit < MIN_QUICK_JOBS)
+        requestedLimit = MIN_QUICK_JOBS;
+
+    if (requestedLimit > MAX_QUICK_JOBS)
+        requestedLimit = MAX_QUICK_JOBS;
+
+    // On ne peut pas afficher davantage d'offres
+    // que celles réellement générées par le jeu.
+    const int64_t effectiveCount =
+        (originalCount < requestedLimit)
+        ? originalCount
+        : requestedLimit;
+
+    // Aucune modification nécessaire.
+    if (effectiveCount >= originalCount)
+    {
+        o_QuickJobsRowUpdate(param1, param2);
+        return;
+    }
+
+    // Adresse du compteur.
     auto* countPointer =
         reinterpret_cast<volatile int64_t*>(countAddress);
 
-    *countPointer = 1;
+    // Application temporaire de la limite.
+    *countPointer = effectiveCount;
 
-    // Appel original avec le compteur temporairement limité.
+    // Appel de la fonction originale avec le compteur limité.
     o_QuickJobsRowUpdate(param1, param2);
 
-    // Restauration du compteur original.
+    // Restauration du nombre original d'entrées.
     *countPointer = originalCount;
 
-    // Logs limités pour éviter de saturer le journal.
-    const uint64_t call =
-        g_quickJobsRowCallCount.fetch_add(1) + 1;
+    // ========================================================
+    // LOGGING
+    // ========================================================
 
-    if (call <= 20)
-    {
-        char buffer[256];
 
-        std::snprintf(
-            buffer,
-            sizeof(buffer),
-            "[QJ ROW TEST] index=%llu | originalCount=%lld | temporaryCount=1 | restored",
-            static_cast<unsigned long long>(param2),
-            static_cast<long long>(originalCount)
-        );
+    
+    char buffer[320];
 
-        LogMessage(SPF_LOG_INFO, buffer);
-    }
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+
+        "[QJ ROW] index=%llu | originalCount=%lld | "
+        "displayLimit=%lld | effectiveCount=%lld | restored",
+
+        static_cast<unsigned long long>(param2),
+        static_cast<long long>(originalCount),
+        static_cast<long long>(requestedLimit),
+        static_cast<long long>(effectiveCount)
+    );
+
+    LogMessage(SPF_LOG_INFO, buffer);
+    
 }
 
 // ============================================================
@@ -195,17 +273,20 @@ static void RegisterQuickJobsRowHook(
             SPF_LOG_ERROR,
             "[QJ ROW HOOK] Hooks API unavailable"
         );
+
         return;
     }
 
     const SPF_Hooks_API* hooks = coreAPI->hooks;
 
-    if (!hooks->Hook_FindPattern || !hooks->Hook_Register)
+    if (!hooks->Hook_FindPattern ||
+        !hooks->Hook_Register)
     {
         LogMessage(
             SPF_LOG_ERROR,
             "[QJ ROW HOOK] Missing API functions"
         );
+
         return;
     }
 
@@ -218,6 +299,7 @@ static void RegisterQuickJobsRowHook(
             SPF_LOG_ERROR,
             "[QJ ROW HOOK] Signature not found"
         );
+
         return;
     }
 
@@ -232,6 +314,7 @@ static void RegisterQuickJobsRowHook(
                 SPF_LOG_ERROR,
                 "[QJ ROW HOOK] Invalid function start"
             );
+
             return;
         }
     }
@@ -316,14 +399,6 @@ static void OnGameplayEvent(
         return;
 
     const auto& delivery = data->job_delivered;
-
-    if (!g_limitQuickJobsAfterTutorial.exchange(true))
-    {
-        LogMessage(
-            SPF_LOG_INFO,
-            "[QJ ROW TEST] Limiting Quick Jobs display to one row."
-        );
-    }
 
     char buffer[512];
 
@@ -411,18 +486,27 @@ static void OnActivated(const SPF_Core_API* coreAPI)
             SPF_LOG_ERROR,
             "SPF Core API unavailable."
         );
+
         return;
     }
 
     g_coreAPI = coreAPI;
 
-    g_limitQuickJobsAfterTutorial.store(true);
+    // Définition du nombre de quick job limité
+    g_quickJobsDisplayLimit.store(3);
 
-    LogMessage(
-        SPF_LOG_INFO,
-        "[QJ ROW TEST] Quick Jobs limitation enabled immediately"
+    //g_quickJobsRowCallCount.store(0);
+
+    char buffer[128];
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "[QJ LIMIT] Initial display limit: %lld",
+        static_cast<long long>(g_quickJobsDisplayLimit.load())
     );
-    g_quickJobsRowCallCount.store(0);
+
+    LogMessage(SPF_LOG_INFO, buffer);
 
     RegisterQuickJobsRowHook(coreAPI);
 
@@ -436,6 +520,7 @@ static void OnActivated(const SPF_Core_API* coreAPI)
             SPF_LOG_ERROR,
             "SPF Telemetry API unavailable."
         );
+
         return;
     }
 
@@ -448,6 +533,7 @@ static void OnActivated(const SPF_Core_API* coreAPI)
             SPF_LOG_ERROR,
             "Unable to initialize telemetry context."
         );
+
         return;
     }
 
@@ -477,7 +563,7 @@ static void OnActivated(const SPF_Core_API* coreAPI)
     {
         LogMessage(
             SPF_LOG_ERROR,
-            "Gameplay event callback registration failed."
+            "Gameplay telemetry callback registration failed."
         );
     }
 
@@ -505,7 +591,8 @@ static void OnUnload()
     g_gameplayCallback = nullptr;
     g_telemetryHandle = nullptr;
 
-    g_limitQuickJobsAfterTutorial.store(false);
+    // Réinitialisation de la limite.
+    g_quickJobsDisplayLimit.store(1);
 
     g_quickJobsRowHook = nullptr;
     o_QuickJobsRowUpdate = nullptr;
