@@ -6,7 +6,7 @@ An [Archipelago](https://archipelago.gg) multiworld randomizer integration for *
 
 ## Concept
 
-You start with no jobs, a weak engine and a limited gearbox.
+You start with no jobs, Archipelago check can unlock quick jobs, concessionar access, garage and truck
 Items found across the multiworld unlock jobs and gradually improve your truck
 and your finances.
 
@@ -18,11 +18,11 @@ and your finances.
 
 ## Items
 
-- Jobs
-- Engine upgrades
-- Additional gears
+- Quick jobs
+- truck dealer acess
+- Garage
+- Truck
 - Money
-- Contracts
 
 ## Goal
 
