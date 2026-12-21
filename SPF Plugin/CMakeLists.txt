@@ -106,6 +106,11 @@ endif()
 #     winmm.lib
 #     version.lib
 # )
+target_link_libraries(
+    ETS2Archipelago
+    PRIVATE
+    ws2_32
+)
 #
 # Expose CMake project() values as C++ preprocessor macros
 # so PLUGIN_NAME and PLUGIN_VERSION and PLUGIN_AUTHOR stay in sync automatically.

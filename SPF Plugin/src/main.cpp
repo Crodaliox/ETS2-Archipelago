@@ -1,3 +1,6 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include <SPF_Plugin.h>
 #include <SPF_Manifest_API.h>
 #include <SPF_Telemetry_API.h>
@@ -12,6 +15,14 @@
 #include <mutex>
 #include <unordered_set>
 #include <type_traits>
+#include <thread>
+#include <chrono>
+#include <condition_variable>
+#include <string>
+#include <vector>
+#include <utility>
+
+#pragma comment(lib, "Ws2_32.lib")
 
 // ============================================================
 // CONFIGURATION
@@ -56,6 +67,506 @@ static SPF_Telemetry_Callback_Handle* g_gameplayCallback = nullptr;
 static QuickJobsRowUpdate_t o_QuickJobsRowUpdate = nullptr;
 static SPF_Hook_Handle* g_quickJobsRowHook = nullptr;
 
+
+// ============================================================
+// ARCHIPELAGO TCP BRIDGE
+// ============================================================
+
+static constexpr const char* AP_BRIDGE_HOST = "127.0.0.1";
+static constexpr unsigned short AP_BRIDGE_PORT = 39821;
+static constexpr int AP_BRIDGE_PROTOCOL = 1;
+
+static std::atomic<bool> g_bridgeStop{ false };
+static std::atomic<bool> g_bridgeConnected{ false };
+
+static std::thread g_bridgeThread;
+
+static std::mutex g_bridgeWaitMutex;
+static std::condition_variable g_bridgeWaitCv;
+
+static std::mutex g_bridgeLogMutex;
+
+static std::vector<std::pair<SPF_LogLevel, std::string>>
+g_bridgePendingLogs;
+
+// ------------------------------------------------------------
+// LOG QUEUE
+// ------------------------------------------------------------
+
+static void LogMessage(SPF_LogLevel level, const char* message)
+{
+    if (!g_loggerAPI || !g_loggerHandle || !message)
+        return;
+
+    g_loggerAPI->Log(g_loggerHandle, level, message);
+}
+
+static void QueueBridgeLog(
+    SPF_LogLevel level,
+    const char* message
+)
+{
+    if (!message)
+        return;
+
+    std::lock_guard<std::mutex> lock(g_bridgeLogMutex);
+
+    g_bridgePendingLogs.emplace_back(level, message);
+}
+
+static void FlushBridgeLogs()
+{
+    std::vector<std::pair<SPF_LogLevel, std::string>> pending;
+
+    {
+        std::lock_guard<std::mutex> lock(g_bridgeLogMutex);
+        pending.swap(g_bridgePendingLogs);
+    }
+
+    for (const auto& entry : pending)
+    {
+        LogMessage(entry.first, entry.second.c_str());
+    }
+}
+
+// ------------------------------------------------------------
+// WAIT
+// ------------------------------------------------------------
+
+static void WaitForBridgeRetry()
+{
+    std::unique_lock<std::mutex> lock(g_bridgeWaitMutex);
+
+    g_bridgeWaitCv.wait_for(
+        lock,
+        std::chrono::seconds(2),
+        []()
+        {
+            return g_bridgeStop.load();
+        }
+    );
+}
+
+// ------------------------------------------------------------
+// TCP SEND
+// ------------------------------------------------------------
+
+static bool BridgeSendAll(
+    SOCKET socketHandle,
+    const char* data,
+    int length
+)
+{
+    int sent = 0;
+
+    while (sent < length && !g_bridgeStop.load())
+    {
+        const int result = send(
+            socketHandle,
+            data + sent,
+            length - sent,
+            0
+        );
+
+        if (result == SOCKET_ERROR || result == 0)
+            return false;
+
+        sent += result;
+    }
+
+    return sent == length;
+}
+
+// ------------------------------------------------------------
+// JSON TYPE EXTRACTION
+// ------------------------------------------------------------
+
+// Le handshake utilise uniquement le champ "type".
+// Il n'est pas nécessaire d'introduire une bibliothèque JSON
+// externe pour cette première étape.
+
+static std::string GetJsonStringField(
+    const std::string& json,
+    const char* field
+)
+{
+    const std::string key =
+        std::string("\"") + field + "\"";
+
+    const size_t keyPosition = json.find(key);
+
+    if (keyPosition == std::string::npos)
+        return {};
+
+    const size_t colonPosition =
+        json.find(':', keyPosition + key.length());
+
+    if (colonPosition == std::string::npos)
+        return {};
+
+    const size_t firstQuote =
+        json.find('"', colonPosition + 1);
+
+    if (firstQuote == std::string::npos)
+        return {};
+
+    const size_t secondQuote =
+        json.find('"', firstQuote + 1);
+
+    if (secondQuote == std::string::npos)
+        return {};
+
+    return json.substr(
+        firstQuote + 1,
+        secondQuote - firstQuote - 1
+    );
+}
+
+// ------------------------------------------------------------
+// TCP CONNECTION WORKER
+// ------------------------------------------------------------
+
+static void ArchipelagoBridgeWorker()
+{
+    WSADATA wsaData{};
+
+    const int startupResult =
+        WSAStartup(MAKEWORD(2, 2), &wsaData);
+
+    if (startupResult != 0)
+    {
+        QueueBridgeLog(
+            SPF_LOG_ERROR,
+            "[AP TCP] WSAStartup failed"
+        );
+        return;
+    }
+
+    QueueBridgeLog(
+        SPF_LOG_INFO,
+        "[AP TCP] Bridge worker started"
+    );
+
+    bool waitingMessageSent = false;
+
+    while (!g_bridgeStop.load())
+    {
+        SOCKET socketHandle = socket(
+            AF_INET,
+            SOCK_STREAM,
+            IPPROTO_TCP
+        );
+
+        if (socketHandle == INVALID_SOCKET)
+        {
+            if (!waitingMessageSent)
+            {
+                QueueBridgeLog(
+                    SPF_LOG_ERROR,
+                    "[AP TCP] Unable to create socket"
+                );
+
+                waitingMessageSent = true;
+            }
+
+            WaitForBridgeRetry();
+            continue;
+        }
+
+        sockaddr_in serverAddress{};
+
+        serverAddress.sin_family = AF_INET;
+        serverAddress.sin_port = htons(AP_BRIDGE_PORT);
+
+        if (InetPtonA(
+            AF_INET,
+            AP_BRIDGE_HOST,
+            &serverAddress.sin_addr
+        ) != 1)
+        {
+            QueueBridgeLog(
+                SPF_LOG_ERROR,
+                "[AP TCP] Invalid server address"
+            );
+
+            closesocket(socketHandle);
+            WaitForBridgeRetry();
+            continue;
+        }
+
+        const int connectionResult = connect(
+            socketHandle,
+            reinterpret_cast<sockaddr*>(&serverAddress),
+            sizeof(serverAddress)
+        );
+
+        if (connectionResult == SOCKET_ERROR)
+        {
+            if (!waitingMessageSent)
+            {
+                const int error = WSAGetLastError();
+
+                char buffer[256];
+
+                std::snprintf(
+                    buffer,
+                    sizeof(buffer),
+                    "[AP TCP] Python server unavailable | WSA error=%d | retrying",
+                    error
+                );
+
+                QueueBridgeLog(SPF_LOG_WARN, buffer);
+
+                waitingMessageSent = true;
+            }
+
+            closesocket(socketHandle);
+            WaitForBridgeRetry();
+            continue;
+        }
+
+        waitingMessageSent = false;
+
+        // Receive timeout: permet un arrêt propre du thread.
+        DWORD timeoutMs = 1000;
+
+        setsockopt(
+            socketHandle,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            reinterpret_cast<const char*>(&timeoutMs),
+            sizeof(timeoutMs)
+        );
+
+        QueueBridgeLog(
+            SPF_LOG_INFO,
+            "[AP TCP] Connected to Python server"
+        );
+
+        // ----------------------------------------------------
+        // HANDSHAKE
+        // ----------------------------------------------------
+
+        const char helloMessage[] =
+            "{\"type\":\"hello\",\"protocol\":1}\n";
+
+        if (!BridgeSendAll(
+            socketHandle,
+            helloMessage,
+            static_cast<int>(sizeof(helloMessage) - 1)
+        ))
+        {
+            QueueBridgeLog(
+                SPF_LOG_WARN,
+                "[AP TCP] Failed to send hello"
+            );
+
+            closesocket(socketHandle);
+            WaitForBridgeRetry();
+            continue;
+        }
+
+        QueueBridgeLog(
+            SPF_LOG_INFO,
+            "[AP TCP] Hello sent; waiting for welcome"
+        );
+
+        // ----------------------------------------------------
+        // RECEIVE LOOP
+        // ----------------------------------------------------
+
+        std::string receiveBuffer;
+
+        bool handshakeCompleted = false;
+        bool protocolRejected = false;
+        bool receivedItemWarningSent = false;
+
+        char temporaryBuffer[4096];
+
+        while (!g_bridgeStop.load())
+        {
+            const int received = recv(
+                socketHandle,
+                temporaryBuffer,
+                sizeof(temporaryBuffer),
+                0
+            );
+
+            if (received == SOCKET_ERROR)
+            {
+                const int error = WSAGetLastError();
+
+                if (error == WSAETIMEDOUT ||
+                    error == WSAEWOULDBLOCK)
+                {
+                    continue;
+                }
+
+                break;
+            }
+
+            if (received == 0)
+                break;
+
+            receiveBuffer.append(
+                temporaryBuffer,
+                received
+            );
+
+            // Limite identique au protocole Python.
+            if (receiveBuffer.size() > 64 * 1024)
+            {
+                QueueBridgeLog(
+                    SPF_LOG_ERROR,
+                    "[AP TCP] Incoming message exceeds 64 KiB"
+                );
+
+                break;
+            }
+
+            // JSON Lines : un message par ligne.
+            size_t newlinePosition = 0;
+
+            while ((newlinePosition = receiveBuffer.find('\n'))
+                != std::string::npos)
+            {
+                std::string line =
+                    receiveBuffer.substr(0, newlinePosition);
+
+                receiveBuffer.erase(
+                    0,
+                    newlinePosition + 1
+                );
+
+                if (line.empty())
+                    continue;
+
+                const std::string messageType =
+                    GetJsonStringField(line, "type");
+
+                if (messageType == "welcome")
+                {
+                    handshakeCompleted = true;
+                    g_bridgeConnected.store(true);
+
+                    QueueBridgeLog(
+                        SPF_LOG_INFO,
+                        "[AP TCP] Handshake accepted by Python"
+                    );
+
+                    continue;
+                }
+
+                if (messageType == "bridge_error")
+                {
+                    QueueBridgeLog(
+                        SPF_LOG_ERROR,
+                        "[AP TCP] Python rejected bridge handshake"
+                    );
+
+                    protocolRejected = true;
+                    break;
+                }
+
+                if (messageType == "bridge_error")
+                {
+                    QueueBridgeLog(
+                        SPF_LOG_ERROR,
+                        "[AP TCP] Python rejected bridge handshake"
+                    );
+
+                    break;
+                }
+
+                if (messageType == "received_item" &&
+                    !receivedItemWarningSent)
+                {
+                    QueueBridgeLog(
+                        SPF_LOG_WARN,
+                        "[AP TCP] received_item received, but item handling is not implemented yet"
+                    );
+
+                    receivedItemWarningSent = true;
+                    continue;
+                }
+
+                // Les autres messages seront traités dans
+                // l'étape suivante du protocole.
+            }
+
+            if (protocolRejected)
+                break;
+        }
+
+        g_bridgeConnected.store(false);
+
+        closesocket(socketHandle);
+
+        if (!g_bridgeStop.load())
+        {
+            QueueBridgeLog(
+                SPF_LOG_WARN,
+                handshakeCompleted
+                ? "[AP TCP] Python connection lost; reconnecting"
+                : "[AP TCP] Connection closed before handshake; reconnecting"
+            );
+
+            WaitForBridgeRetry();
+        }
+    }
+
+    g_bridgeConnected.store(false);
+
+    WSACleanup();
+
+    QueueBridgeLog(
+        SPF_LOG_INFO,
+        "[AP TCP] Bridge worker stopped"
+    );
+}
+
+// ------------------------------------------------------------
+// START
+// ------------------------------------------------------------
+
+static void StartArchipelagoBridge()
+{
+    if (g_bridgeThread.joinable())
+        return;
+
+    g_bridgeStop.store(false);
+
+    try
+    {
+        g_bridgeThread = std::thread(
+            ArchipelagoBridgeWorker
+        );
+    }
+    catch (const std::exception&)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP TCP] Failed to start bridge thread"
+        );
+    }
+}
+
+// ------------------------------------------------------------
+// STOP
+// ------------------------------------------------------------
+
+static void StopArchipelagoBridge()
+{
+    g_bridgeStop.store(true);
+
+    g_bridgeWaitCv.notify_all();
+
+    if (g_bridgeThread.joinable())
+        g_bridgeThread.join();
+
+    g_bridgeConnected.store(false);
+}
+
 // ============================================================
 // QUICK JOBS PROGRESSION
 // ============================================================
@@ -84,17 +595,6 @@ static std::unordered_set<int64_t> g_processedLocationChecks;
 // Nombre maximum de Quick Jobs actuellement affichables.
 static std::atomic<int64_t> g_quickJobsDisplayLimit{ 0 };
 
-// ============================================================
-// LOGGING
-// ============================================================
-
-static void LogMessage(SPF_LogLevel level, const char* message)
-{
-    if (!g_loggerAPI || !g_loggerHandle || !message)
-        return;
-
-    g_loggerAPI->Log(g_loggerHandle, level, message);
-}
 
 // ============================================================
 // QUICK JOBS DISPLAY LIMIT
@@ -354,6 +854,7 @@ static void OnJobData(
     void* user_data
 )
 {
+    FlushBridgeLogs();
     if (!data)
         return;
 
@@ -624,6 +1125,7 @@ static void OnTruckData(
     void* user_data
 )
 {
+    FlushBridgeLogs();
     if (!data || !g_loggerAPI || !g_formattingAPI || !g_loggerHandle)
         return;
 
@@ -659,6 +1161,7 @@ static void OnGameplayEvent(
     void* user_data
 )
 {
+    FlushBridgeLogs();
     if (!event_id || !data)
         return;
 
@@ -757,6 +1260,11 @@ static void OnLoad(const SPF_Load_API* loadAPI)
     g_loggerHandle = g_loggerAPI->Log_GetContext(PLUGIN_NAME);
 
     LogMessage(SPF_LOG_INFO, "ETS2 Archipelago Telemetry loaded.");
+
+    // Démarrage TCP dès le chargement du plugin SPF.
+    LogMessage(SPF_LOG_INFO, "[AP TCP] Starting bridge at plugin load.");
+    // Démarrage de la communication Archipelago.
+    StartArchipelagoBridge();
 }
 
 static void OnActivated(const SPF_Core_API* coreAPI)
@@ -769,8 +1277,7 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
     g_coreAPI = coreAPI;
 
-    // Initialisation de la progression.
-    ResetArchipelagoProgress();
+   
 
     // TEST ARCHIPELAGO :
     // 1 déblocage temporaire + 1 déblocage permanent = limite 2.
@@ -848,19 +1355,37 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 }
 
 // ============================================================
+// PLUGIN UPDATE
+// ============================================================
+
+static void OnUpdate()
+{
+    // Affiche les messages produits par le thread TCP.
+    FlushBridgeLogs();
+}
+
+// ============================================================
 // PLUGIN UNLOAD
 // ============================================================
 
 static void OnUnload()
 {
-    LogMessage(SPF_LOG_INFO, "ETS2 Archipelago Telemetry unloaded.");
+    // Arrêter et attendre le thread réseau.
+    StopArchipelagoBridge();
+
+    // Récupérer les derniers logs.
+    FlushBridgeLogs();
+
+    LogMessage(
+        SPF_LOG_INFO,
+        "ETS2 Archipelago Telemetry unloaded."
+    );
 
     g_truckCallback = nullptr;
     g_jobDataCallback = nullptr;
     g_gameplayCallback = nullptr;
     g_telemetryHandle = nullptr;
 
-    ResetArchipelagoProgress();
 
     g_quickJobsRowHook = nullptr;
     o_QuickJobsRowUpdate = nullptr;
