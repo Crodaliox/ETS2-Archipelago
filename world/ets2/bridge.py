@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
+from CommonClient import logger
 from typing import Any, TYPE_CHECKING
 
 from .config import BRIDGE_HOST, BRIDGE_PORT, BRIDGE_PROTOCOL_VERSION
@@ -16,7 +16,7 @@ from .config import BRIDGE_HOST, BRIDGE_PORT, BRIDGE_PROTOCOL_VERSION
 if TYPE_CHECKING:
     from .client import ETS2Context
 
-logger = logging.getLogger("ETS2Bridge")
+
 MAX_MESSAGE_BYTES = 64 * 1024
 
 
