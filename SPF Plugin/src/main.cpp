@@ -84,10 +84,7 @@ static std::thread g_bridgeThread;
 static std::mutex g_bridgeWaitMutex;
 static std::condition_variable g_bridgeWaitCv;
 
-static std::mutex g_bridgeLogMutex;
-
-static std::vector<std::pair<SPF_LogLevel, std::string>>
-g_bridgePendingLogs;
+static std::mutex g_spfLogMutex;
 
 // ------------------------------------------------------------
 // LOG QUEUE
@@ -95,7 +92,12 @@ g_bridgePendingLogs;
 
 static void LogMessage(SPF_LogLevel level, const char* message)
 {
-    if (!g_loggerAPI || !g_loggerHandle || !message)
+    if (!message)
+        return;
+
+    std::lock_guard<std::mutex> lock(g_spfLogMutex);
+
+    if (!g_loggerAPI || !g_loggerHandle)
         return;
 
     g_loggerAPI->Log(g_loggerHandle, level, message);
@@ -106,28 +108,10 @@ static void QueueBridgeLog(
     const char* message
 )
 {
-    if (!message)
-        return;
-
-    std::lock_guard<std::mutex> lock(g_bridgeLogMutex);
-
-    g_bridgePendingLogs.emplace_back(level, message);
+    LogMessage(level, message);
 }
 
-static void FlushBridgeLogs()
-{
-    std::vector<std::pair<SPF_LogLevel, std::string>> pending;
 
-    {
-        std::lock_guard<std::mutex> lock(g_bridgeLogMutex);
-        pending.swap(g_bridgePendingLogs);
-    }
-
-    for (const auto& entry : pending)
-    {
-        LogMessage(entry.first, entry.second.c_str());
-    }
-}
 
 // ------------------------------------------------------------
 // WAIT
@@ -854,7 +838,7 @@ static void OnJobData(
     void* user_data
 )
 {
-    FlushBridgeLogs();
+
     if (!data)
         return;
 
@@ -1125,7 +1109,7 @@ static void OnTruckData(
     void* user_data
 )
 {
-    FlushBridgeLogs();
+    //FlushBridgeLogs();
     if (!data || !g_loggerAPI || !g_formattingAPI || !g_loggerHandle)
         return;
 
@@ -1161,7 +1145,7 @@ static void OnGameplayEvent(
     void* user_data
 )
 {
-    FlushBridgeLogs();
+    //FlushBridgeLogs();
     if (!event_id || !data)
         return;
 
@@ -1265,6 +1249,14 @@ static void OnLoad(const SPF_Load_API* loadAPI)
     LogMessage(SPF_LOG_INFO, "[AP TCP] Starting bridge at plugin load.");
     // Démarrage de la communication Archipelago.
     StartArchipelagoBridge();
+
+    LogMessage(
+        SPF_LOG_INFO,
+        "[AP TCP] OnLoad reached: starting bridge."
+    );
+
+    // Affiche les messages produits par le thread TCP.
+    //FlushBridgeLogs();
 }
 
 static void OnActivated(const SPF_Core_API* coreAPI)
@@ -1315,12 +1307,12 @@ static void OnActivated(const SPF_Core_API* coreAPI)
     // Lire l'état initial avant l'inscription aux mises à jour.
     InitializeJobStateFromTelemetry();
 
-    g_truckCallback =
-        coreAPI->telemetry->Tel_RegisterForTruckData(
-            g_telemetryHandle,
-            OnTruckData,
-            nullptr
-        );
+    //g_truckCallback =
+    //    coreAPI->telemetry->Tel_RegisterForTruckData(
+    //        g_telemetryHandle,
+    //        OnTruckData,
+    //        nullptr
+    //    );
 
     g_jobDataCallback =
         coreAPI->telemetry->Tel_RegisterForJobData(
@@ -1336,8 +1328,8 @@ static void OnActivated(const SPF_Core_API* coreAPI)
             nullptr
         );
 
-    if (!g_truckCallback)
-        LogMessage(SPF_LOG_ERROR, "Truck telemetry callback registration failed.");
+    //if (!g_truckCallback)
+    //    LogMessage(SPF_LOG_ERROR, "Truck telemetry callback registration failed.");
 
     if (!g_jobDataCallback)
         LogMessage(SPF_LOG_ERROR, "Job data telemetry callback registration failed.");
@@ -1360,8 +1352,7 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
 static void OnUpdate()
 {
-    // Affiche les messages produits par le thread TCP.
-    FlushBridgeLogs();
+    
 }
 
 // ============================================================
@@ -1374,7 +1365,7 @@ static void OnUnload()
     StopArchipelagoBridge();
 
     // Récupérer les derniers logs.
-    FlushBridgeLogs();
+    //FlushBridgeLogs();
 
     LogMessage(
         SPF_LOG_INFO,
@@ -1426,6 +1417,7 @@ extern "C"
         exports->OnGameWorldReady = nullptr;
         exports->OnLanguageChanged = nullptr;
         exports->OnWorldUnloaded = nullptr;
+        exports->OnUpdate = nullptr;
 
         return true;
     }
