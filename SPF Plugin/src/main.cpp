@@ -1,6 +1,11 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <SPF_Plugin.h>
 #include <SPF_Manifest_API.h>
 #include <SPF_Telemetry_API.h>
@@ -11,9 +16,10 @@
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cerrno>
 #include <atomic>
 #include <mutex>
-#include <unordered_set>
 #include <type_traits>
 #include <thread>
 #include <chrono>
@@ -21,6 +27,13 @@
 #include <string>
 #include <vector>
 #include <utility>
+#include <deque>
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <exception>
 
 #pragma comment(lib, "Ws2_32.lib")
 
@@ -39,16 +52,6 @@ using QuickJobsRowUpdate_t = void(*)(void*, uint64_t);
 static constexpr int64_t MAX_QUICK_JOBS = 1024;
 
 // ============================================================
-// ARCHIPELAGO CHECK TYPES
-// ============================================================
-
-enum class ArchipelagoCheckType
-{
-    Temporary,
-    Permanent
-};
-
-// ============================================================
 // GLOBAL STATE
 // ============================================================
 
@@ -60,13 +63,52 @@ static SPF_Logger_Handle* g_loggerHandle = nullptr;
 
 static SPF_Telemetry_Handle* g_telemetryHandle = nullptr;
 
-static SPF_Telemetry_Callback_Handle* g_truckCallback = nullptr;
 static SPF_Telemetry_Callback_Handle* g_jobDataCallback = nullptr;
 static SPF_Telemetry_Callback_Handle* g_gameplayCallback = nullptr;
 
 static QuickJobsRowUpdate_t o_QuickJobsRowUpdate = nullptr;
 static SPF_Hook_Handle* g_quickJobsRowHook = nullptr;
 
+// ============================================================
+// QUICK JOBS PROGRESSION STATE
+// ============================================================
+
+// Items Archipelago actuellement appliqués.
+// Ces valeurs sont restaurées depuis le fichier de progression du slot.
+static int64_t g_permanentQuickJobs = 0;
+static int64_t g_temporaryQuickJobsAvailable = 0;
+
+// Etat précédent de SPF_JobData::on_job.
+static bool g_jobStateInitialized = false;
+static bool g_previousOnJob = false;
+
+// Synchronise les accès aux compteurs, à la session et à l'index ReceivedItems.
+static std::mutex g_progressMutex;
+
+static std::atomic<int64_t> g_quickJobsDisplayLimit{ 0 };
+
+// Identité de la session AP active et prochain index attendu.
+static std::string g_activeSessionId;
+static uint64_t g_nextItemIndex = 0;
+
+// Compteur temporaire pour les deux Locations du World de test actuel.
+static uint64_t g_deliveryCheckCounter = 0;
+static constexpr uint64_t MAX_TEST_DELIVERY_CHECKS = 2;
+
+// ============================================================
+// PENDING ARCHIPELAGO LOCATION CHECKS
+// ============================================================
+
+struct PendingLocationCheck
+{
+    std::string eventId;
+    std::string locationName;
+    std::string jsonLine;
+    std::chrono::steady_clock::time_point nextAttempt;
+};
+
+static std::mutex g_locationCheckMutex;
+static std::deque<PendingLocationCheck> g_pendingLocationChecks;
 
 // ============================================================
 // ARCHIPELAGO TCP BRIDGE
@@ -86,8 +128,16 @@ static std::condition_variable g_bridgeWaitCv;
 
 static std::mutex g_spfLogMutex;
 
+// Forward declarations shared by the bridge and telemetry handlers.
+static void SetQuickJobsDisplayLimit(int64_t newLimit);
+static bool SavePluginState();
+static bool LoadPluginStateForSession(const std::string& sessionId);
+static void LoadLastPluginSession();
+static void HandleLocationAck(const std::string& message);
+static bool HandleReceivedItem(const std::string& message, SOCKET socketHandle);
+
 // ------------------------------------------------------------
-// LOG QUEUE
+// LOGGING
 // ------------------------------------------------------------
 
 static void LogMessage(SPF_LogLevel level, const char* message)
@@ -111,6 +161,402 @@ static void QueueBridgeLog(
     LogMessage(level, message);
 }
 
+
+// ============================================================
+// ARCHIPELAGO PERSISTENCE
+// ============================================================
+
+// L'état est stocké hors du dossier du jeu et du dépôt Archipelago.
+// Chaque session/seed possède son propre fichier.
+static std::filesystem::path GetPluginStateDirectory()
+{
+    const char* localAppData = std::getenv("LOCALAPPDATA");
+
+    if (localAppData && *localAppData)
+    {
+        return std::filesystem::path(localAppData)
+            / "Archipelago"
+            / "ETS2Archipelago";
+    }
+
+    return std::filesystem::current_path()
+        / "ETS2Archipelago";
+}
+
+static bool IsSafeSessionId(const std::string& sessionId)
+{
+    if (sessionId.empty() || sessionId.size() > 128)
+        return false;
+
+    for (unsigned char ch : sessionId)
+    {
+        if (!std::isalnum(ch) && ch != '-' && ch != '_')
+            return false;
+    }
+
+    return true;
+}
+
+static std::filesystem::path GetPluginStatePath(
+    const std::string& sessionId
+)
+{
+    return GetPluginStateDirectory()
+        / ("plugin_state_" + sessionId + ".ini");
+}
+
+static bool WriteTextFileAtomically(
+    const std::filesystem::path& destination,
+    const std::string& content
+)
+{
+    try
+    {
+        std::filesystem::create_directories(destination.parent_path());
+
+        std::filesystem::path temporary = destination;
+        temporary += ".tmp";
+
+        {
+            std::ofstream output(
+                temporary,
+                std::ios::binary | std::ios::trunc
+            );
+
+            if (!output)
+                return false;
+
+            output.write(
+                content.data(),
+                static_cast<std::streamsize>(content.size())
+            );
+
+            output.flush();
+
+            if (!output.good())
+                return false;
+        }
+
+        // MoveFileEx remplace aussi le fichier existant sous Windows.
+        if (!MoveFileExW(
+            temporary.c_str(),
+            destination.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        ))
+        {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            return false;
+        }
+
+        return true;
+    }
+    catch (const std::exception&)
+    {
+        return false;
+    }
+}
+
+// Appelée avec g_progressMutex déjà verrouillé.
+// Elle prend ensuite g_locationCheckMutex : aucun autre chemin du plugin
+// ne conserve g_locationCheckMutex pendant qu'il demande g_progressMutex.
+static bool SavePluginStateLocked()
+{
+    // Tant qu'aucun slot AP n'est identifié, il n'y a pas de fichier de session
+    // à mettre à jour. La file reste en mémoire et sera sauvegardée après welcome.
+    if (g_activeSessionId.empty())
+        return true;
+
+    if (!IsSafeSessionId(g_activeSessionId))
+        return false;
+
+    std::ostringstream output;
+
+    output << "version=1\n";
+    output << "session_id=" << g_activeSessionId << "\n";
+    output << "next_item_index=" << g_nextItemIndex << "\n";
+    output << "permanent_quick_jobs=" << g_permanentQuickJobs << "\n";
+    output << "temporary_quick_jobs=" << g_temporaryQuickJobsAvailable << "\n";
+    output << "delivery_check_counter=" << g_deliveryCheckCounter << "\n";
+
+    {
+        std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
+
+        for (const auto& check : g_pendingLocationChecks)
+        {
+            // Les noms utilisés ici sont les noms de Locations du World de test.
+            // Le séparateur "|" est interdit dans les event IDs et noms de Location.
+            output << "pending_location="
+                << check.eventId << "|"
+                << check.locationName << "\n";
+        }
+    }
+
+    const auto statePath = GetPluginStatePath(g_activeSessionId);
+
+    if (!WriteTextFileAtomically(statePath, output.str()))
+        return false;
+
+    const auto lastSessionPath =
+        GetPluginStateDirectory() / "last_session.txt";
+
+    return WriteTextFileAtomically(lastSessionPath, g_activeSessionId + "\n");
+}
+
+static bool SavePluginState()
+{
+    std::lock_guard<std::mutex> progressLock(g_progressMutex);
+    return SavePluginStateLocked();
+}
+
+static bool LoadPluginStateForSession(const std::string& sessionId)
+{
+    if (!IsSafeSessionId(sessionId))
+        return false;
+
+    bool hadPreviousSession = false;
+    uint64_t runtimeDeliveryCounter = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+
+        if (g_activeSessionId == sessionId)
+            return true;
+
+        hadPreviousSession = !g_activeSessionId.empty();
+        runtimeDeliveryCounter = g_deliveryCheckCounter;
+    }
+
+    uint64_t nextItemIndex = 0;
+    int64_t permanentQuickJobs = 0;
+    int64_t temporaryQuickJobs = 0;
+    uint64_t deliveryCounter = 0;
+
+    std::deque<PendingLocationCheck> pendingChecks;
+
+    const auto statePath = GetPluginStatePath(sessionId);
+    std::error_code existsError;
+    const bool stateFileExists =
+        std::filesystem::exists(statePath, existsError);
+
+    if (existsError)
+        return false;
+
+    // Si le plugin s'est connecté à Python avant que le slot AP ne soit
+    // authentifié, des checks ont pu être générés sans session_id. Lors de
+    // la première identification de session, ne pas perdre ce compteur ni
+    // les checks encore en attente.
+    if (!stateFileExists && !hadPreviousSession)
+    {
+        deliveryCounter = runtimeDeliveryCounter;
+
+        std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
+        pendingChecks = g_pendingLocationChecks;
+    }
+
+    std::ifstream input(statePath, std::ios::binary);
+
+    if (input)
+    {
+        std::string line;
+
+        while (std::getline(input, line))
+        {
+            const size_t equals = line.find('=');
+
+            if (equals == std::string::npos)
+                continue;
+
+            const std::string key = line.substr(0, equals);
+            const std::string value = line.substr(equals + 1);
+
+            try
+            {
+                if (key == "next_item_index")
+                    nextItemIndex = std::stoull(value);
+                else if (key == "permanent_quick_jobs")
+                    permanentQuickJobs = std::stoll(value);
+                else if (key == "temporary_quick_jobs")
+                    temporaryQuickJobs = std::stoll(value);
+                else if (key == "delivery_check_counter")
+                    deliveryCounter = std::stoull(value);
+                else if (key == "pending_location")
+                {
+                    const size_t separator = value.find('|');
+
+                    if (separator == std::string::npos)
+                        continue;
+
+                    const std::string eventId = value.substr(0, separator);
+                    const std::string locationName = value.substr(separator + 1);
+
+                    if (eventId.empty() || locationName.empty())
+                        continue;
+
+                    const std::string jsonLine =
+                        "{\"type\":\"location_check\","
+                        "\"event_id\":\"" + eventId + "\","
+                        "\"location_name\":\"" + locationName + "\"}\n";
+
+                    pendingChecks.push_back({
+                        eventId,
+                        locationName,
+                        jsonLine,
+                        std::chrono::steady_clock::now()
+                        });
+                }
+            }
+            catch (const std::exception&)
+            {
+                // Une valeur mal formée est ignorée ; les autres clés restent récupérables.
+            }
+        }
+    }
+
+    if (permanentQuickJobs < 0)
+        permanentQuickJobs = 0;
+    if (temporaryQuickJobs < 0)
+        temporaryQuickJobs = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+
+        g_activeSessionId = sessionId;
+        g_nextItemIndex = nextItemIndex;
+        g_permanentQuickJobs = permanentQuickJobs;
+        g_temporaryQuickJobsAvailable = temporaryQuickJobs;
+        g_deliveryCheckCounter = deliveryCounter;
+
+    }
+
+    const size_t pendingCount = pendingChecks.size();
+
+    {
+        std::lock_guard<std::mutex> lock(g_locationCheckMutex);
+        g_pendingLocationChecks = std::move(pendingChecks);
+    }
+
+    SetQuickJobsDisplayLimit(
+        std::clamp<int64_t>(
+            permanentQuickJobs + temporaryQuickJobs,
+            0,
+            MAX_QUICK_JOBS
+        )
+    );
+
+    char buffer[256];
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "[AP STATE] Session restored | nextItemIndex=%llu | permanent=%lld | temporary=%lld | pendingChecks=%llu",
+        static_cast<unsigned long long>(nextItemIndex),
+        static_cast<long long>(permanentQuickJobs),
+        static_cast<long long>(temporaryQuickJobs),
+        static_cast<unsigned long long>(pendingCount)
+    );
+
+    LogMessage(SPF_LOG_INFO, buffer);
+
+    return true;
+}
+
+static void LoadLastPluginSession()
+{
+    const auto lastSessionPath =
+        GetPluginStateDirectory() / "last_session.txt";
+
+    std::ifstream input(lastSessionPath, std::ios::binary);
+
+    if (!input)
+        return;
+
+    std::string sessionId;
+    std::getline(input, sessionId);
+
+    if (!sessionId.empty())
+        LoadPluginStateForSession(sessionId);
+}
+
+// ============================================================
+// QUEUE DELIVERY LOCATION CHECK
+// ============================================================
+
+static void QueueDeliveryLocationCheck()
+{
+    uint64_t deliveryNumber = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+        deliveryNumber = ++g_deliveryCheckCounter;
+    }
+
+    // Le World ETS2 minimal actuel contient deux Locations de test.
+    // Cette table devra être remplacée lorsque les vraies Locations
+    // de livraison seront définies dans l'APWorld.
+    if (deliveryNumber > MAX_TEST_DELIVERY_CHECKS)
+    {
+        LogMessage(
+            SPF_LOG_WARN,
+            "[AP CHECK] Test locations exhausted. No more delivery checks available."
+        );
+
+        SavePluginState();
+        return;
+    }
+
+    const std::string locationName =
+        deliveryNumber == 1
+        ? "Test Delivery 1"
+        : "Test Delivery 2";
+
+    const auto timestamp =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()
+        ).count();
+
+    const std::string eventId =
+        "ets2-delivery-" +
+        std::to_string(timestamp) + "-" +
+        std::to_string(deliveryNumber);
+
+    const std::string jsonLine =
+        "{\"type\":\"location_check\","
+        "\"event_id\":\"" + eventId + "\","
+        "\"location_name\":\"" + locationName + "\"}\n";
+
+    {
+        std::lock_guard<std::mutex> lock(g_locationCheckMutex);
+
+        g_pendingLocationChecks.push_back({
+            eventId,
+            locationName,
+            jsonLine,
+            std::chrono::steady_clock::now()
+            });
+    }
+
+    if (!SavePluginState())
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP CHECK] Could not persist pending delivery check"
+        );
+    }
+
+    char buffer[320];
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "[AP CHECK] Delivery check queued | Number=%llu | Location=%s | EventID=%s",
+        static_cast<unsigned long long>(deliveryNumber),
+        locationName.c_str(),
+        eventId.c_str()
+    );
+
+    LogMessage(SPF_LOG_INFO, buffer);
+}
 
 
 // ------------------------------------------------------------
@@ -161,6 +607,58 @@ static bool BridgeSendAll(
     return sent == length;
 }
 
+// ============================================================
+// SEND PENDING LOCATION CHECKS
+// ============================================================
+
+static bool SendPendingLocationChecks(SOCKET socketHandle)
+{
+    std::vector<std::string> messages;
+
+    const auto now = std::chrono::steady_clock::now();
+
+    {
+        std::lock_guard<std::mutex> lock(g_locationCheckMutex);
+
+        for (auto& check : g_pendingLocationChecks)
+        {
+            if (now >= check.nextAttempt)
+            {
+                // Éviter les renvois trop fréquents si Python
+                // n'a pas encore répondu.
+                check.nextAttempt =
+                    now + std::chrono::seconds(5);
+
+                messages.push_back(check.jsonLine);
+            }
+        }
+    }
+
+    for (const auto& message : messages)
+    {
+        if (!BridgeSendAll(
+            socketHandle,
+            message.c_str(),
+            static_cast<int>(message.size())
+        ))
+        {
+            LogMessage(
+                SPF_LOG_WARN,
+                "[AP CHECK] Failed to send location check"
+            );
+
+            return false;
+        }
+
+        LogMessage(
+            SPF_LOG_INFO,
+            "[AP CHECK] Location check sent to Python"
+        );
+    }
+
+    return true;
+}
+
 // ------------------------------------------------------------
 // JSON TYPE EXTRACTION
 // ------------------------------------------------------------
@@ -188,22 +686,419 @@ static std::string GetJsonStringField(
     if (colonPosition == std::string::npos)
         return {};
 
-    const size_t firstQuote =
-        json.find('"', colonPosition + 1);
+    size_t position = colonPosition + 1;
 
-    if (firstQuote == std::string::npos)
+    while (position < json.length() &&
+        std::isspace(static_cast<unsigned char>(json[position])))
+    {
+        ++position;
+    }
+
+    // A JSON null or another non-string value is not a string field.
+    if (position >= json.length() || json[position] != '"')
         return {};
 
-    const size_t secondQuote =
-        json.find('"', firstQuote + 1);
+    ++position;
 
-    if (secondQuote == std::string::npos)
-        return {};
+    std::string value;
 
-    return json.substr(
-        firstQuote + 1,
-        secondQuote - firstQuote - 1
+    while (position < json.length())
+    {
+        const char ch = json[position++];
+
+        if (ch == '"')
+            return value;
+
+        if (ch == '\\' && position < json.length())
+        {
+            const char escaped = json[position++];
+
+            switch (escaped)
+            {
+            case '"':  value.push_back('"');  break;
+            case '\\': value.push_back('\\'); break;
+            case '/':  value.push_back('/');  break;
+            case 'b':  value.push_back('\b'); break;
+            case 'f':  value.push_back('\f'); break;
+            case 'n':  value.push_back('\n'); break;
+            case 'r':  value.push_back('\r'); break;
+            case 't':  value.push_back('\t'); break;
+            default:
+                // Unicode escape sequences are not needed for our protocol
+                // identifiers; preserve the escaped character rather than
+                // reading beyond the string.
+                value.push_back(escaped);
+                break;
+            }
+
+            continue;
+        }
+
+        value.push_back(ch);
+    }
+
+    return {};
+}
+
+static bool GetJsonUInt64Field(
+    const std::string& json,
+    const char* field,
+    uint64_t& value
+)
+{
+    const std::string key =
+        std::string("\"") + field + "\"";
+
+    const size_t keyPosition = json.find(key);
+
+    if (keyPosition == std::string::npos)
+        return false;
+
+    const size_t colonPosition =
+        json.find(':', keyPosition + key.length());
+
+    if (colonPosition == std::string::npos)
+        return false;
+
+    size_t position = colonPosition + 1;
+
+    while (position < json.length() &&
+        std::isspace(static_cast<unsigned char>(json[position])))
+    {
+        ++position;
+    }
+
+    if (position >= json.length() ||
+        !std::isdigit(static_cast<unsigned char>(json[position])))
+    {
+        return false;
+    }
+
+    const char* begin = json.c_str() + position;
+    char* end = nullptr;
+
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(begin, &end, 10);
+
+    if (errno == ERANGE || end == begin)
+        return false;
+
+    value = static_cast<uint64_t>(parsed);
+    return true;
+}
+
+static bool GetJsonBoolField(
+    const std::string& json,
+    const char* field,
+    bool& value
+)
+{
+    const std::string key =
+        std::string("\"") + field + "\"";
+
+    const size_t keyPosition = json.find(key);
+
+    if (keyPosition == std::string::npos)
+        return false;
+
+    const size_t colonPosition =
+        json.find(':', keyPosition + key.length());
+
+    if (colonPosition == std::string::npos)
+        return false;
+
+    size_t position = colonPosition + 1;
+
+    while (position < json.length() &&
+        std::isspace(static_cast<unsigned char>(json[position])))
+    {
+        ++position;
+    }
+
+    if (json.compare(position, 4, "true") == 0)
+    {
+        value = true;
+        return true;
+    }
+
+    if (json.compare(position, 5, "false") == 0)
+    {
+        value = false;
+        return true;
+    }
+
+    return false;
+}
+
+
+// ============================================================
+// LOCATION ACK HANDLING
+// ============================================================
+
+static void HandleLocationAck(const std::string& message)
+{
+    const std::string eventId =
+        GetJsonStringField(message, "event_id");
+
+    bool accepted = false;
+
+    if (eventId.empty() ||
+        !GetJsonBoolField(message, "accepted", accepted))
+    {
+        LogMessage(
+            SPF_LOG_WARN,
+            "[AP CHECK] Invalid location acknowledgement"
+        );
+        return;
+    }
+
+    bool found = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_locationCheckMutex);
+
+        auto it = std::find_if(
+            g_pendingLocationChecks.begin(),
+            g_pendingLocationChecks.end(),
+            [&eventId](const PendingLocationCheck& check)
+            {
+                return check.eventId == eventId;
+            }
+        );
+
+        if (it == g_pendingLocationChecks.end())
+            return;
+
+        found = true;
+
+        if (accepted)
+        {
+            g_pendingLocationChecks.erase(it);
+        }
+        else
+        {
+            it->nextAttempt =
+                std::chrono::steady_clock::now() +
+                std::chrono::seconds(3);
+        }
+    }
+
+    if (found && !SavePluginState())
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP CHECK] Failed to persist location acknowledgement state"
+        );
+    }
+
+    if (found && accepted)
+    {
+        LogMessage(
+            SPF_LOG_INFO,
+            "[AP CHECK] Location accepted by Python"
+        );
+    }
+    else if (found)
+    {
+        LogMessage(
+            SPF_LOG_WARN,
+            "[AP CHECK] Location rejected by Python; retry scheduled"
+        );
+    }
+}
+
+// ============================================================
+// ARCHIPELAGO RECEIVED ITEMS
+// ============================================================
+
+// Apply one ReceivedItems entry from the Python client.
+//
+// The durable identity is (session_id, index), not a Location ID.
+// The Python client only advances its own cursor after receiving item_ack.
+static bool HandleReceivedItem(
+    const std::string& message,
+    SOCKET socketHandle
+)
+{
+    const std::string sessionId =
+        GetJsonStringField(message, "session_id");
+
+    const std::string itemKind =
+        GetJsonStringField(message, "item_kind");
+
+    uint64_t protocolVersion = 0;
+    uint64_t itemIndex = 0;
+    uint64_t expectedIndex = 0;
+
+    if (!GetJsonUInt64Field(message, "protocol", protocolVersion) ||
+        protocolVersion != AP_BRIDGE_PROTOCOL ||
+        !IsSafeSessionId(sessionId) ||
+        !GetJsonUInt64Field(message, "index", itemIndex))
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP ITEM] Invalid received_item message (missing session_id or index)"
+        );
+        return true; // Keep the TCP connection alive; no ACK is sent.
+    }
+
+    if (!LoadPluginStateForSession(sessionId))
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP ITEM] Unable to load persistent state for received item"
+        );
+        return true;
+    }
+
+    bool duplicate = false;
+    bool outOfOrder = false;
+    bool unsupported = false;
+
+    int64_t newLimit = 0;
+    int64_t permanentCount = 0;
+    int64_t temporaryCount = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+
+        if (g_activeSessionId != sessionId)
+        {
+            LogMessage(
+                SPF_LOG_ERROR,
+                "[AP ITEM] Session changed while processing received item"
+            );
+            return true;
+        }
+
+        expectedIndex = g_nextItemIndex;
+
+        if (itemIndex < g_nextItemIndex)
+        {
+            // Previous application was persisted but its ACK may have been lost.
+            duplicate = true;
+        }
+        else if (itemIndex > g_nextItemIndex)
+        {
+            // Do not ACK a gap: Python will retry and/or request a resync.
+            outOfOrder = true;
+        }
+        else
+        {
+            const int64_t previousPermanent = g_permanentQuickJobs;
+            const int64_t previousTemporary = g_temporaryQuickJobsAvailable;
+            const uint64_t previousIndex = g_nextItemIndex;
+
+            if (itemKind == "temporary_quick_job")
+            {
+                if (g_temporaryQuickJobsAvailable < MAX_QUICK_JOBS)
+                    ++g_temporaryQuickJobsAvailable;
+                else
+                    unsupported = true; // Valid item, but capacity is already capped.
+            }
+            else if (itemKind == "permanent_quick_job")
+            {
+                if (g_permanentQuickJobs < MAX_QUICK_JOBS)
+                    ++g_permanentQuickJobs;
+                else
+                    unsupported = true;
+            }
+            else
+            {
+                // Unknown item kinds are deliberately ignored but acknowledged,
+                // as required by the bridge protocol, so they do not block later items.
+                unsupported = true;
+            }
+
+            ++g_nextItemIndex;
+
+            // Persist the effect and the ReceivedItems cursor BEFORE sending ACK.
+            if (!SavePluginStateLocked())
+            {
+                g_permanentQuickJobs = previousPermanent;
+                g_temporaryQuickJobsAvailable = previousTemporary;
+                g_nextItemIndex = previousIndex;
+
+                LogMessage(
+                    SPF_LOG_ERROR,
+                    "[AP ITEM] Could not persist item; ACK withheld"
+                );
+                return true;
+            }
+        }
+
+        newLimit = std::clamp<int64_t>(
+            g_permanentQuickJobs + g_temporaryQuickJobsAvailable,
+            0,
+            MAX_QUICK_JOBS
+        );
+
+        permanentCount = g_permanentQuickJobs;
+        temporaryCount = g_temporaryQuickJobsAvailable;
+    }
+
+    if (outOfOrder)
+    {
+        char buffer[256];
+
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP ITEM] Received index out of order | received=%llu | expected=%llu",
+            static_cast<unsigned long long>(itemIndex),
+            static_cast<unsigned long long>(expectedIndex)
+        );
+
+        LogMessage(SPF_LOG_ERROR, buffer);
+        return true; // No ACK: Python must retry/resynchronize.
+    }
+
+    if (!duplicate)
+        SetQuickJobsDisplayLimit(newLimit);
+
+    // ACK a duplicate only because the previous application was persisted.
+    // Unknown/capped items are acknowledged as deliberately ignored.
+    char ackMessage[512];
+
+    std::snprintf(
+        ackMessage,
+        sizeof(ackMessage),
+        "{\"type\":\"item_ack\",\"session_id\":\"%s\",\"index\":%llu,\"applied\":true}\n",
+        sessionId.c_str(),
+        static_cast<unsigned long long>(itemIndex)
     );
+
+    if (!BridgeSendAll(
+        socketHandle,
+        ackMessage,
+        static_cast<int>(std::strlen(ackMessage))
+    ))
+    {
+        LogMessage(
+            SPF_LOG_WARN,
+            "[AP ITEM] Failed to send item_ack; Python will retry"
+        );
+        return false;
+    }
+
+    char logBuffer[384];
+
+    std::snprintf(
+        logBuffer,
+        sizeof(logBuffer),
+        "[AP ITEM] %s | Index=%llu | Kind=%s | Permanent=%lld | TemporaryAvailable=%lld | DisplayLimit=%lld",
+        duplicate ? "Duplicate already applied; ACK resent" :
+        (unsupported ? "Item ignored and acknowledged" : "Item applied and acknowledged"),
+        static_cast<unsigned long long>(itemIndex),
+        itemKind.empty() ? "unknown" : itemKind.c_str(),
+        static_cast<long long>(permanentCount),
+        static_cast<long long>(temporaryCount),
+        static_cast<long long>(newLimit)
+    );
+
+    LogMessage(unsupported ? SPF_LOG_WARN : SPF_LOG_INFO, logBuffer);
+
+    return true;
 }
 
 // ------------------------------------------------------------
@@ -331,13 +1226,19 @@ static void ArchipelagoBridgeWorker()
         // HANDSHAKE
         // ----------------------------------------------------
 
-        const char helloMessage[] =
-            "{\"type\":\"hello\",\"protocol\":1}\n";
+        char helloMessage[128];
+
+        std::snprintf(
+            helloMessage,
+            sizeof(helloMessage),
+            "{\"type\":\"hello\",\"protocol\":%d}\n",
+            AP_BRIDGE_PROTOCOL
+        );
 
         if (!BridgeSendAll(
             socketHandle,
             helloMessage,
-            static_cast<int>(sizeof(helloMessage) - 1)
+            static_cast<int>(std::strlen(helloMessage))
         ))
         {
             QueueBridgeLog(
@@ -363,7 +1264,7 @@ static void ArchipelagoBridgeWorker()
 
         bool handshakeCompleted = false;
         bool protocolRejected = false;
-        bool receivedItemWarningSent = false;
+        bool stopConnection = false;
 
         char temporaryBuffer[4096];
 
@@ -383,6 +1284,12 @@ static void ArchipelagoBridgeWorker()
                 if (error == WSAETIMEDOUT ||
                     error == WSAEWOULDBLOCK)
                 {
+                    if (handshakeCompleted &&
+                        !SendPendingLocationChecks(socketHandle))
+                    {
+                        break;
+                    }
+
                     continue;
                 }
 
@@ -430,8 +1337,43 @@ static void ArchipelagoBridgeWorker()
 
                 if (messageType == "welcome")
                 {
+                    uint64_t protocolVersion = 0;
+
+                    if (!GetJsonUInt64Field(line, "protocol", protocolVersion) ||
+                        protocolVersion != AP_BRIDGE_PROTOCOL)
+                    {
+                        QueueBridgeLog(
+                            SPF_LOG_ERROR,
+                            "[AP TCP] Invalid welcome protocol version"
+                        );
+
+                        protocolRejected = true;
+                        break;
+                    }
+
                     handshakeCompleted = true;
                     g_bridgeConnected.store(true);
+
+                    const std::string sessionId =
+                        GetJsonStringField(line, "session_id");
+
+                    if (!sessionId.empty())
+                    {
+                        if (!LoadPluginStateForSession(sessionId))
+                        {
+                            QueueBridgeLog(
+                                SPF_LOG_ERROR,
+                                "[AP STATE] Could not restore Archipelago session state"
+                            );
+                        }
+                    }
+                    else
+                    {
+                        QueueBridgeLog(
+                            SPF_LOG_WARN,
+                            "[AP TCP] Local bridge connected; no Archipelago slot is attached yet"
+                        );
+                    }
 
                     QueueBridgeLog(
                         SPF_LOG_INFO,
@@ -452,34 +1394,49 @@ static void ArchipelagoBridgeWorker()
                     break;
                 }
 
-                if (messageType == "bridge_error")
+                if (messageType == "location_ack")
                 {
-                    QueueBridgeLog(
-                        SPF_LOG_ERROR,
-                        "[AP TCP] Python rejected bridge handshake"
-                    );
-
-                    break;
-                }
-
-                if (messageType == "received_item" &&
-                    !receivedItemWarningSent)
-                {
-                    QueueBridgeLog(
-                        SPF_LOG_WARN,
-                        "[AP TCP] received_item received, but item handling is not implemented yet"
-                    );
-
-                    receivedItemWarningSent = true;
+                    HandleLocationAck(line);
                     continue;
                 }
 
-                // Les autres messages seront traités dans
-                // l'étape suivante du protocole.
+                if (messageType == "received_item")
+                {
+                    if (!HandleReceivedItem(line, socketHandle))
+                    {
+                        stopConnection = true;
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (messageType == "pong")
+                {
+                    continue;
+                }
+
+                if (messageType == "goal_ack")
+                {
+                    QueueBridgeLog(
+                        SPF_LOG_INFO,
+                        "[AP GOAL] Python acknowledged goal completion"
+                    );
+                    continue;
+                }
+
+                // Les messages inconnus sont ignorés afin de conserver
+                // la compatibilité avec les extensions futures du protocole.
             }
 
-            if (protocolRejected)
+            if (protocolRejected || stopConnection)
                 break;
+
+            if (handshakeCompleted &&
+                !SendPendingLocationChecks(socketHandle))
+            {
+                break;
+            }
         }
 
         g_bridgeConnected.store(false);
@@ -555,30 +1512,8 @@ static void StopArchipelagoBridge()
 // QUICK JOBS PROGRESSION
 // ============================================================
 
-// Nombre de déblocages permanents reçus.
-// Ces déblocages ne sont jamais consommés lors d'une sélection.
-static int64_t g_permanentQuickJobs = 0;
-
-// Nombre de déblocages temporaires encore disponibles.
-// Un déblocage temporaire est retiré au démarrage de la prochaine
-// mission détectée par le passage de on_job=false à on_job=true.
-static int64_t g_temporaryQuickJobsAvailable = 0;
-
-// État précédent de SPF_JobData.on_job.
-// Le déblocage temporaire est consommé sur le front false -> true.
-static bool g_jobStateInitialized = false;
-static bool g_previousOnJob = false;
-
-// Synchronisation des accès à la progression et à l'état de mission.
-static std::mutex g_progressMutex;
-
-// Identifiants des checks déjà reçus.
-// Empêche de compter plusieurs fois le même check.
-static std::unordered_set<int64_t> g_processedLocationChecks;
-
-// Nombre maximum de Quick Jobs actuellement affichables.
-static std::atomic<int64_t> g_quickJobsDisplayLimit{ 0 };
-
+// Les compteurs de progression sont déclarés dans GLOBAL STATE.
+// Cette section contient les opérations métier associées.
 
 // ============================================================
 // QUICK JOBS DISPLAY LIMIT
@@ -638,89 +1573,6 @@ static int64_t CalculateQuickJobsLimitLocked()
         total = MAX_QUICK_JOBS;
 
     return total;
-}
-
-// ============================================================
-// ARCHIPELAGO - CHECK RECEIVED
-// ============================================================
-
-// Point d'entrée à appeler lorsqu'un check Archipelago est reçu.
-//
-// locationId : identifiant unique de la location Archipelago.
-// type       : Temporary ou Permanent.
-//
-// Exemple :
-// OnArchipelagoCheckReceived(123456, ArchipelagoCheckType::Temporary);
-// OnArchipelagoCheckReceived(123457, ArchipelagoCheckType::Permanent);
-
-static bool OnArchipelagoCheckReceived(
-    int64_t locationId,
-    ArchipelagoCheckType type
-)
-{
-    if (locationId <= 0)
-    {
-        LogMessage(SPF_LOG_ERROR, "[AP CHECK] Invalid location ID");
-        return false;
-    }
-
-    if (type != ArchipelagoCheckType::Temporary &&
-        type != ArchipelagoCheckType::Permanent)
-    {
-        LogMessage(SPF_LOG_ERROR, "[AP CHECK] Invalid check type");
-        return false;
-    }
-
-    int64_t newLimit = 0;
-    int64_t permanentCount = 0;
-    int64_t temporaryCount = 0;
-
-    {
-        std::lock_guard<std::mutex> lock(g_progressMutex);
-
-        // Un même check ne doit être appliqué qu'une seule fois.
-        const auto result = g_processedLocationChecks.insert(locationId);
-
-        if (!result.second)
-        {
-            LogMessage(SPF_LOG_INFO, "[AP CHECK] Duplicate check ignored");
-            return false;
-        }
-
-        if (type == ArchipelagoCheckType::Temporary)
-        {
-            if (g_temporaryQuickJobsAvailable < MAX_QUICK_JOBS)
-                ++g_temporaryQuickJobsAvailable;
-        }
-        else
-        {
-            if (g_permanentQuickJobs < MAX_QUICK_JOBS)
-                ++g_permanentQuickJobs;
-        }
-
-        newLimit = CalculateQuickJobsLimitLocked();
-        permanentCount = g_permanentQuickJobs;
-        temporaryCount = g_temporaryQuickJobsAvailable;
-    }
-
-    SetQuickJobsDisplayLimit(newLimit);
-
-    char buffer[320];
-
-    std::snprintf(
-        buffer,
-        sizeof(buffer),
-        "[AP CHECK] Received | ID=%lld | Type=%s | "
-        "Permanent=%lld | TemporaryAvailable=%lld | DisplayLimit=%lld",
-        static_cast<long long>(locationId),
-        type == ArchipelagoCheckType::Temporary ? "TEMPORARY" : "PERMANENT",
-        static_cast<long long>(permanentCount),
-        static_cast<long long>(temporaryCount),
-        static_cast<long long>(newLimit)
-    );
-
-    LogMessage(SPF_LOG_INFO, buffer);
-    return true;
 }
 
 // ============================================================
@@ -793,10 +1645,19 @@ static void HandleJobStateChange(bool currentOnJob, const char* source)
     if (!jobStarted && !jobEnded)
         return;
 
-    // Re-appliquer la limite au début d'une mission. Si aucun temporaire
-    // n'est disponible, la valeur reste identique.
+    // Sauvegarder la consommation du slot temporaire au démarrage de mission.
     if (jobStarted)
+    {
         SetQuickJobsDisplayLimit(newLimit);
+
+        if (!SavePluginState())
+        {
+            LogMessage(
+                SPF_LOG_WARN,
+                "[AP STATE] Could not persist temporary Quick Job consumption"
+            );
+        }
+    }
 
     char buffer[320];
 
@@ -1101,41 +1962,6 @@ static void RegisterQuickJobsRowHook(const SPF_Core_API* coreAPI)
 }
 
 // ============================================================
-// TELEMETRY CALLBACK: TRUCK DATA
-// ============================================================
-
-static void OnTruckData(
-    const SPF_TruckData* data,
-    void* user_data
-)
-{
-    //FlushBridgeLogs();
-    if (!data || !g_loggerAPI || !g_formattingAPI || !g_loggerHandle)
-        return;
-
-    char buffer[256];
-
-    const double speedKmh = static_cast<double>(data->speed * 3.6f);
-    const double rpm = static_cast<double>(data->engine_rpm);
-
-    g_formattingAPI->Fmt_Format(
-        buffer,
-        sizeof(buffer),
-        "Truck | Speed: %.1f km/h | RPM: %.0f",
-        speedKmh,
-        rpm
-    );
-
-    g_loggerAPI->LogThrottled(
-        g_loggerHandle,
-        SPF_LOG_INFO,
-        "truck.telemetry",
-        1000,
-        buffer
-    );
-}
-
-// ============================================================
 // TELEMETRY CALLBACK: GAMEPLAY EVENTS
 // ============================================================
 
@@ -1152,9 +1978,8 @@ static void OnGameplayEvent(
     if (std::strcmp(event_id, "job.delivered") != 0)
         return;
 
-    // La consommation éventuelle a déjà eu lieu au démarrage de la mission.
-    // La livraison ne modifie aucun déblocage. Le retour de on_job à false
-    // est suivi séparément par le callback SPF_JobData.
+    // Une livraison terminée déclenche une LocationCheck.
+    QueueDeliveryLocationCheck();
 
     if (!g_formattingAPI)
         return;
@@ -1184,26 +2009,6 @@ static void OnGameplayEvent(
     );
 
     LogMessage(SPF_LOG_INFO, buffer);
-}
-
-// ============================================================
-// PROGRESSION RESET
-// ============================================================
-
-static void ResetArchipelagoProgress()
-{
-    {
-        std::lock_guard<std::mutex> lock(g_progressMutex);
-
-        g_permanentQuickJobs = 0;
-        g_temporaryQuickJobsAvailable = 0;
-        g_jobStateInitialized = false;
-        g_previousOnJob = false;
-        g_processedLocationChecks.clear();
-    }
-
-    SetQuickJobsDisplayLimit(0);
-    LogMessage(SPF_LOG_INFO, "[AP] Progression state reset");
 }
 
 // ============================================================
@@ -1245,6 +2050,9 @@ static void OnLoad(const SPF_Load_API* loadAPI)
 
     LogMessage(SPF_LOG_INFO, "ETS2 Archipelago Telemetry loaded.");
 
+    // Restaurer la dernière progression AP connue avant toute connexion réseau.
+    LoadLastPluginSession();
+
     // Démarrage TCP dès le chargement du plugin SPF.
     LogMessage(SPF_LOG_INFO, "[AP TCP] Starting bridge at plugin load.");
     // Démarrage de la communication Archipelago.
@@ -1255,8 +2063,6 @@ static void OnLoad(const SPF_Load_API* loadAPI)
         "[AP TCP] OnLoad reached: starting bridge."
     );
 
-    // Affiche les messages produits par le thread TCP.
-    //FlushBridgeLogs();
 }
 
 static void OnActivated(const SPF_Core_API* coreAPI)
@@ -1269,17 +2075,11 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
     g_coreAPI = coreAPI;
 
-   
 
-    // TEST ARCHIPELAGO :
-    // 1 déblocage temporaire + 1 déblocage permanent = limite 2.
-    // À retirer lorsque les vrais checks Archipelago seront connectés.
-    OnArchipelagoCheckReceived(1001, ArchipelagoCheckType::Temporary);
-    OnArchipelagoCheckReceived(1002, ArchipelagoCheckType::Permanent);
 
     LogMessage(
         SPF_LOG_INFO,
-        "[AP] Waiting for Archipelago check callbacks."
+        "[AP] Waiting for Archipelago items and delivery events."
     );
 
     // Hook d'affichage Quick Jobs.
@@ -1307,13 +2107,6 @@ static void OnActivated(const SPF_Core_API* coreAPI)
     // Lire l'état initial avant l'inscription aux mises à jour.
     InitializeJobStateFromTelemetry();
 
-    //g_truckCallback =
-    //    coreAPI->telemetry->Tel_RegisterForTruckData(
-    //        g_telemetryHandle,
-    //        OnTruckData,
-    //        nullptr
-    //    );
-
     g_jobDataCallback =
         coreAPI->telemetry->Tel_RegisterForJobData(
             g_telemetryHandle,
@@ -1328,16 +2121,13 @@ static void OnActivated(const SPF_Core_API* coreAPI)
             nullptr
         );
 
-    //if (!g_truckCallback)
-    //    LogMessage(SPF_LOG_ERROR, "Truck telemetry callback registration failed.");
-
     if (!g_jobDataCallback)
         LogMessage(SPF_LOG_ERROR, "Job data telemetry callback registration failed.");
 
     if (!g_gameplayCallback)
         LogMessage(SPF_LOG_ERROR, "Gameplay telemetry callback registration failed.");
 
-    if (g_truckCallback && g_jobDataCallback && g_gameplayCallback)
+    if (g_jobDataCallback && g_gameplayCallback)
     {
         LogMessage(
             SPF_LOG_INFO,
@@ -1347,32 +2137,27 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 }
 
 // ============================================================
-// PLUGIN UPDATE
-// ============================================================
-
-static void OnUpdate()
-{
-    
-}
-
-// ============================================================
 // PLUGIN UNLOAD
 // ============================================================
 
 static void OnUnload()
 {
-    // Arrêter et attendre le thread réseau.
+    // Arrêter et attendre le thread réseau avant de sauvegarder l'état final.
     StopArchipelagoBridge();
 
-    // Récupérer les derniers logs.
-    //FlushBridgeLogs();
+    if (!SavePluginState())
+    {
+        LogMessage(
+            SPF_LOG_WARN,
+            "[AP STATE] Failed to save the active session state."
+        );
+    }
 
     LogMessage(
         SPF_LOG_INFO,
         "ETS2 Archipelago Telemetry unloaded."
     );
 
-    g_truckCallback = nullptr;
     g_jobDataCallback = nullptr;
     g_gameplayCallback = nullptr;
     g_telemetryHandle = nullptr;
@@ -1412,12 +2197,12 @@ extern "C"
         exports->OnUnload = OnUnload;
 
         exports->OnUpdate = nullptr;
+
         exports->OnRegisterUI = nullptr;
         exports->OnSettingChanged = nullptr;
         exports->OnGameWorldReady = nullptr;
         exports->OnLanguageChanged = nullptr;
         exports->OnWorldUnloaded = nullptr;
-        exports->OnUpdate = nullptr;
 
         return true;
     }
