@@ -311,7 +311,7 @@ def main():
                 last_display_time = now
 
     except KeyboardInterrupt:
-        print("\nArrêt du client ETS2.")
+        print("\nArrêt du world ETS2.")
 
 
 if __name__ == "__main__":
