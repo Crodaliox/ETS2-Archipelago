@@ -469,7 +469,7 @@ static std::string NormalizeCityKey(const std::string& value)
     else if (normalized == "osnabruck") normalized = "osnabrueck"; // token SCS @@osnabruck@@ -> Osnabrück
     else if (normalized == "zurich") normalized = "zuerich";
     // Noms internes SCS parfois plus courts que le nom de Location AP.
-    else if (normalized == "klagenfurt") normalized = "klagenfurt am worthersee";
+    else if (normalized == "klagenfurt") normalized = "klagenfurt am woerthersee";
     else if (normalized == "frankfurt") normalized = "frankfurt am main";
     else if (normalized == "newcastle") normalized = "newcastle upon tyne";
     else if (normalized == "brussels") normalized = "brussel";
@@ -499,22 +499,45 @@ static std::string ReadCityName(uint32_t cityIndex)
     if (!g_gameWorldAPI)
         return {};
 
-    char buffer[256]{};
-    if (g_gameWorldAPI->GW_GetCityNameLocalized)
+    // Priorité au nom interne/stable : les noms localisés peuvent varier selon
+    // la langue du jeu et ne doivent pas décider de la correspondance AP.
+    std::string stableName;
+    if (g_gameWorldAPI->GW_GetCityName)
     {
-        const int localizedResult = g_gameWorldAPI->GW_GetCityNameLocalized(
+        char buffer[256]{};
+        const int result = g_gameWorldAPI->GW_GetCityName(
             cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
         buffer[sizeof(buffer) - 1] = '\0';
-        if (localizedResult >= 0 && buffer[0] != '\0')
-            return std::string(buffer);
+        if (result >= 0 && buffer[0] != '\0')
+        {
+            stableName = buffer;
+            if (GetCanonicalBaseGameCity(stableName))
+                return stableName;
+        }
     }
 
-    std::memset(buffer, 0, sizeof(buffer));
-    const int result = g_gameWorldAPI->GW_GetCityName(
-        cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
-    buffer[sizeof(buffer) - 1] = '\0';
-    if (result >= 0 && buffer[0] != '\0')
-        return std::string(buffer);
+    // Repli sur le nom localisé uniquement si le nom stable ne correspond pas.
+    std::string localizedName;
+    if (g_gameWorldAPI->GW_GetCityNameLocalized)
+    {
+        char buffer[256]{};
+        const int result = g_gameWorldAPI->GW_GetCityNameLocalized(
+            cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
+        buffer[sizeof(buffer) - 1] = '\0';
+        if (result >= 0 && buffer[0] != '\0')
+        {
+            localizedName = buffer;
+            if (GetCanonicalBaseGameCity(localizedName))
+                return localizedName;
+        }
+    }
+
+    // Conserver le nom brut pour que les villes non reconnues soient visibles
+    // dans les logs de diagnostic au lieu de les masquer.
+    if (!stableName.empty())
+        return stableName;
+    if (!localizedName.empty())
+        return localizedName;
 
     char fallback[48]{};
     std::snprintf(fallback, sizeof(fallback), "city_index_%u", cityIndex);
@@ -570,6 +593,14 @@ static bool RefreshCityCache()
             city.supportedByWorld = true;
             ++mapped;
         }
+        else
+        {
+            char line[320]{};
+            std::snprintf(line, sizeof(line),
+                "[CITY MAP] No AP location mapping | index=%u | uid=%u | game_name='%s'",
+                index, city.uid, city.rawName.c_str());
+            LogMessage(SPF_LOG_WARN, line);
+        }
 
         float x = 0.0f, y = 0.0f, z = 0.0f;
         city.hasPosition = city.uid != 0 && g_gameWorldAPI->GW_GetCityPosition(
@@ -604,8 +635,9 @@ static bool RefreshCityCache()
         {
             char line[320]{};
             std::snprintf(line, sizeof(line),
-                "[CITY DATA] %s | center=(%.1f, %.1f) | uid=%u",
-                city.canonicalName.c_str(), city.x, city.z, city.uid);
+                "[CITY DATA] %s | game_name='%s' | center=(%.1f, %.1f) | uid=%u",
+                city.canonicalName.c_str(), city.rawName.c_str(),
+                city.x, city.z, city.uid);
             LogMessage(SPF_LOG_INFO, line);
         }
     }
