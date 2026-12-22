@@ -7,10 +7,12 @@ from typing import TYPE_CHECKING
 from BaseClasses import Item, ItemClassification
 
 from .config import GAME_NAME
-from .locations import LOCATION_NAME_TO_ID
+from .regions import ORIGIN_REGION_NAME
 
 if TYPE_CHECKING:
     from .world import ETS2World
+
+
 
 
 # Do not change already-published IDs. The two Quick Job IDs are retained from
@@ -107,36 +109,45 @@ def create_item(world: ETS2World, name: str) -> ETS2Item:
 
 
 def create_items(world: ETS2World) -> None:
-    """Create fixed rewards and top up the pool to match this world's locations.
+    """Create configured rewards and fill the remaining locations."""
 
-    Brand-only truck commands are no longer awarded by newly generated seeds.
-    Their IDs are preserved above to avoid shifting any already-published IDs.
-    If the YAML option is enabled, missing slots become Temporary Quick Jobs;
-    otherwise they become neutral Nothing filler items.
-    """
+    # Nombre de Permanent Quick Jobs défini dans le YAML.
+    permanent_job_count = int(
+        world.options.permanent_quick_job_count.value
+    )
+
+    # Récompenses fixes.
     fixed_item_names = [
         "Temporary Quick Job",
-        "Permanent Quick Job",
+        *("Permanent Quick Job" for _ in range(permanent_job_count)),
         *SUPPORTED_TRUCK_ITEM_NAMES,
     ]
+
+    # Vérifier que le nombre d'objets ne dépasse pas le nombre de locations.
+    actual_location_count = len(
+        world.get_region(ORIGIN_REGION_NAME).locations
+    )
+
+    missing_item_count = actual_location_count - len(fixed_item_names)
+
+    if missing_item_count < 0:
+        raise ValueError(
+            f"ETS2 has {len(fixed_item_names)} fixed items "
+            f"(including {permanent_job_count} Permanent Quick Jobs) "
+            f"but only {len(ORIGIN_REGION_NAME)} locations. "
+            "Reduce the number of Permanent Quick Jobs or add more locations."
+        )
+
+    # Ajouter les récompenses fixes.
     world.multiworld.itempool.extend(
         world.create_item(name) for name in fixed_item_names
     )
 
-    # This World currently creates one Location per entry in
-    # LOCATION_NAME_TO_ID. Top up only this player's item pool; itempool
-    # may also contain items belonging to other players in a multiworld.
-    missing_item_count = len(LOCATION_NAME_TO_ID) - len(fixed_item_names)
-
-    if missing_item_count < 0:
-        raise ValueError(
-            f"ETS2 has {len(fixed_item_names)} fixed items but only "
-            f"{len(LOCATION_NAME_TO_ID)} locations. Adjust the item pool."
-        )
-
+    # Remplir les emplacements restants.
     use_temporary_jobs = bool(
         world.options.fill_empty_locations_with_temporary_jobs
     )
+
     filler_name = "Temporary Quick Job" if use_temporary_jobs else "Nothing"
 
     world.multiworld.itempool.extend(

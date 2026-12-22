@@ -151,9 +151,18 @@ static std::atomic<int64_t> g_quickJobsDisplayLimit{ 0 };
 static std::string g_activeSessionId;
 static uint64_t g_nextItemIndex = 0;
 
-// Compteur temporaire pour les deux Locations du World de test actuel.
+// Compteur de livraisons terminées pour la session Archipelago.
 static uint64_t g_deliveryCheckCounter = 0;
-static constexpr uint64_t MAX_TEST_DELIVERY_CHECKS = 2;
+
+// Configuration reçue depuis les options YAML du slot Archipelago.
+static constexpr uint64_t DEFAULT_DELIVERY_LOCATION_COUNT = 2;
+static constexpr uint64_t MAX_DELIVERY_LOCATIONS = 1000;
+
+static std::atomic<uint64_t> g_deliveryLocationCount{
+    DEFAULT_DELIVERY_LOCATION_COUNT
+};
+
+static std::atomic<bool> g_deliveryLocationCountReceived{ false };
 
 // ============================================================
 // PENDING ARCHIPELAGO LOCATION CHECKS
@@ -197,7 +206,6 @@ static std::mutex g_apPlayerNameMutex;
 static std::string g_apPlayerName = "Archipelago";
 static std::mutex g_uiNotificationMutex;
 static std::deque<std::string> g_pendingUiNotifications;
-static constexpr size_t MAX_PENDING_UI_NOTIFICATIONS = 32;
 static constexpr const char* UI_NOTIFICATION_WINDOW_ID = "NotificationPump";
 
 // Forward declarations shared by the bridge and telemetry handlers.
@@ -1099,6 +1107,7 @@ static void LoadLastPluginSession()
 // QUEUE DELIVERY LOCATION CHECK
 // ============================================================
 
+
 static void QueueDeliveryLocationCheck()
 {
     uint64_t deliveryNumber = 0;
@@ -1108,24 +1117,32 @@ static void QueueDeliveryLocationCheck()
         deliveryNumber = ++g_deliveryCheckCounter;
     }
 
-    // Le World ETS2 minimal actuel contient deux Locations de test.
-    // Cette table devra être remplacée lorsque les vraies Locations
-    // de livraison seront définies dans l'APWorld.
-    if (deliveryNumber > MAX_TEST_DELIVERY_CHECKS)
+    // Nombre de Locations de livraison autorisées par les options YAML.
+    const uint64_t configuredCount =
+        g_deliveryLocationCount.load(std::memory_order_relaxed);
+
+    // Les livraisons au-delà de la limite ne génèrent aucun check.
+    if (deliveryNumber > configuredCount)
     {
-        LogMessage(
-            SPF_LOG_WARN,
-            "[AP CHECK] Test locations exhausted. No more delivery checks available."
+        char buffer[256]{};
+
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP CHECK] Delivery Location limit reached | Delivery=%llu | ConfiguredLocations=%llu",
+            static_cast<unsigned long long>(deliveryNumber),
+            static_cast<unsigned long long>(configuredCount)
         );
+
+        LogMessage(SPF_LOG_INFO, buffer);
 
         SavePluginState();
         return;
     }
 
+    // Le nom doit correspondre exactement à locations.py.
     const std::string locationName =
-        deliveryNumber == 1
-        ? "Test Delivery 1"
-        : "Test Delivery 2";
+        "Delivery " + std::to_string(deliveryNumber);
 
     const auto timestamp =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1174,6 +1191,7 @@ static void QueueDeliveryLocationCheck()
 
     LogMessage(SPF_LOG_INFO, buffer);
 }
+
 
 
 // ============================================================
@@ -1534,6 +1552,52 @@ static void ApplyCityDiscoveryRadiusFromMessage(const std::string& message)
     }
 }
 
+static void ApplyDeliveryLocationCountFromMessage(
+    const std::string& message
+)
+{
+    uint64_t rawCount = 0;
+
+    if (!GetJsonUInt64Field(
+        message,
+        "delivery_location_count",
+        rawCount
+    ))
+    {
+        return;
+    }
+
+    if (rawCount > MAX_DELIVERY_LOCATIONS)
+    {
+        LogMessage(
+            SPF_LOG_WARN,
+            "[DELIVERY CONFIG] Ignored delivery_location_count outside allowed range (0-1000)"
+        );
+        return;
+    }
+
+    const uint64_t previous =
+        g_deliveryLocationCount.exchange(rawCount);
+
+    const bool firstConfiguration =
+        !g_deliveryLocationCountReceived.exchange(true);
+
+    if (firstConfiguration || previous != rawCount)
+    {
+        char buffer[192]{};
+
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[DELIVERY CONFIG] Delivery Location count received from slot: %llu%s",
+            static_cast<unsigned long long>(rawCount),
+            previous != rawCount ? " (updated)" : ""
+        );
+
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
+}
+
 static void ApplyPlayerNameFromMessage(const std::string& message)
 {
     const std::string playerName = GetJsonStringField(message, "player_name");
@@ -1564,12 +1628,27 @@ static void EnqueueUiNotification(const std::string& notification)
     if (notification.empty())
         return;
 
-    std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
-    // Bound memory if a large number of events arrive before the UI starts.
-    if (g_pendingUiNotifications.size() >= MAX_PENDING_UI_NOTIFICATIONS)
-        g_pendingUiNotifications.pop_front();
+    size_t pendingCount = 0;
 
-    g_pendingUiNotifications.push_back(notification);
+    {
+        std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
+
+        // Conserver toutes les notifications dans leur ordre d'arrivée.
+        g_pendingUiNotifications.push_back(notification);
+
+        pendingCount = g_pendingUiNotifications.size();
+    }
+
+    char buffer[160]{};
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "[AP UI] Notification queued | Pending=%llu",
+        static_cast<unsigned long long>(pendingCount)
+    );
+
+    LogMessage(SPF_LOG_INFO, buffer);
 }
 
 static void QueueReceivedItemNotification(
@@ -1581,17 +1660,21 @@ static void QueueReceivedItemNotification(
     if (itemName.empty())
         return;
 
-    // Keep this toast focused on the reward and its sender. A location check
-    // is a separate Archipelago event and does not necessarily award an item
-    // to the local player.
-    std::string notification = "**Item received**\n" + itemName;
+    std::string notification =
+        "ITEM RECEIVED\n" + itemName;
 
     if (!sourcePlayerName.empty())
+    {
         notification += "\nFrom: " + sourcePlayerName;
+    }
     else if (sourceLocationName == "Starting inventory")
+    {
         notification += "\nFrom: Starting inventory";
+    }
     else
+    {
         notification += "\nFrom: Unknown sender";
+    }
 
     EnqueueUiNotification(notification);
 }
@@ -1882,6 +1965,21 @@ static bool HandleReceivedItem(
     if (!duplicate)
         SetQuickJobsDisplayLimit(newLimit);
 
+    // Afficher la notification après sauvegarde de l'item,
+    // sans attendre la réussite de l'envoi de item_ack.
+    if (!duplicate)
+    {
+        const std::string displayItemName =
+            !itemName.empty() ? itemName :
+            (!itemKind.empty() ? itemKind : "Archipelago item");
+
+        QueueReceivedItemNotification(
+            displayItemName,
+            sourcePlayerName,
+            sourceLocationName
+        );
+    }
+
     // ACK a duplicate only because the previous application was persisted.
     // Unknown/capped items are acknowledged as deliberately ignored.
     char ackMessage[512];
@@ -1925,19 +2023,19 @@ static bool HandleReceivedItem(
 
     LogMessage(unsupported ? SPF_LOG_WARN : SPF_LOG_INFO, logBuffer);
 
-    // Show each newly received item only after its effect/cursor was persisted
-    // and item_ack was successfully sent. Retransmitted duplicates stay silent.
-    if (!duplicate)
-    {
-        const std::string displayItemName =
-            !itemName.empty() ? itemName :
-            (!itemKind.empty() ? itemKind : "Archipelago item");
-        QueueReceivedItemNotification(
-            displayItemName,
-            sourcePlayerName,
-            sourceLocationName
-        );
-    }
+    //// Show each newly received item only after its effect/cursor was persisted
+    //// and item_ack was successfully sent. Retransmitted duplicates stay silent.
+    //if (!duplicate)
+    //{
+    //    const std::string displayItemName =
+    //        !itemName.empty() ? itemName :
+    //        (!itemKind.empty() ? itemKind : "Archipelago item");
+    //    QueueReceivedItemNotification(
+    //        displayItemName,
+    //        sourcePlayerName,
+    //        sourceLocationName
+    //    );
+    //}
 
     return true;
 }
@@ -2194,7 +2292,9 @@ static void ArchipelagoBridgeWorker()
 
                     handshakeCompleted = true;
                     g_bridgeConnected.store(true);
+
                     ApplyCityDiscoveryRadiusFromMessage(line);
+                    ApplyDeliveryLocationCountFromMessage(line);
                     ApplyPlayerNameFromMessage(line);
 
                     const std::string sessionId =
@@ -2246,6 +2346,7 @@ static void ArchipelagoBridgeWorker()
                 if (messageType == "settings")
                 {
                     ApplyCityDiscoveryRadiusFromMessage(line);
+                    ApplyDeliveryLocationCountFromMessage(line);
                     ApplyPlayerNameFromMessage(line);
                     const std::string settingsSessionId = GetJsonStringField(line, "session_id");
                     if (!settingsSessionId.empty())
@@ -3081,21 +3182,54 @@ static void OnUpdate()
 // PLUGIN MANIFEST
 // ============================================================
 
-static void DrawNotificationPump(SPF_UI_API* ui, void* /*userData*/)
+static void DrawNotificationPump(
+    SPF_UI_API* ui,
+    void* /*userData*/
+)
 {
-    if (!ui || !ui->UI_ShowNotification)
-        return;
+    static bool callbackLogged = false;
+    static bool apiWarningLogged = false;
 
-    // STACK mode preserves each notification instead of replacing the one
-    // currently shown at the top of the screen.
-    static auto nextNotificationAt = std::chrono::steady_clock::time_point{};
+    if (!ui || !ui->UI_ShowNotification)
+    {
+        if (!apiWarningLogged)
+        {
+            LogMessage(
+                SPF_LOG_ERROR,
+                "[AP UI] UI_ShowNotification unavailable in draw callback"
+            );
+
+            apiWarningLogged = true;
+        }
+
+        return;
+    }
+
+    if (!callbackLogged)
+    {
+        callbackLogged = true;
+
+        LogMessage(
+            SPF_LOG_INFO,
+            "[AP UI] Notification draw callback is running"
+        );
+    }
+
+    apiWarningLogged = false;
+
+    static auto nextNotificationAt =
+        std::chrono::steady_clock::time_point{};
+
     const auto now = std::chrono::steady_clock::now();
+
     if (now < nextNotificationAt)
         return;
 
     std::string message;
+
     {
         std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
+
         if (g_pendingUiNotifications.empty())
             return;
 
@@ -3104,37 +3238,74 @@ static void DrawNotificationPump(SPF_UI_API* ui, void* /*userData*/)
     }
 
     SPF_Notification_Params params{};
+
     params.type = SPF_NOTIFICATION_SUCCESS;
     params.message = message.c_str();
     params.mode = SPF_NOTIF_MODE_STACK;
     params.duration = 5.0f;
+
     params.r = 0.0f;
     params.g = 0.0f;
     params.b = 0.0f;
     params.a = 0.0f;
+
     params.custom_icon = nullptr;
 
-    const SPF_Notification_Handle handle = ui->UI_ShowNotification(&params);
+    const SPF_Notification_Handle handle =
+        ui->UI_ShowNotification(&params);
+
     if (!handle)
     {
-        // Do not lose a reward toast if SPF temporarily rejects the request.
+        // SPF n'a pas créé la notification :
+        // la remettre en tête de file pour ne pas la perdre.
+        size_t pendingCount = 0;
+
         {
             std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
-            g_pendingUiNotifications.push_front(std::move(message));
+
+            g_pendingUiNotifications.push_front(
+                std::move(message)
+            );
+
+            pendingCount = g_pendingUiNotifications.size();
         }
-        nextNotificationAt = now + std::chrono::milliseconds(1500);
-        LogMessage(SPF_LOG_WARN, "[AP UI] SPF did not create the item notification; queued for retry");
+
+        nextNotificationAt =
+            now + std::chrono::milliseconds(1500);
+
+        char buffer[192]{};
+
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP UI] SPF notification failed | Pending=%llu | Retry scheduled",
+            static_cast<unsigned long long>(pendingCount)
+        );
+
+        LogMessage(SPF_LOG_WARN, buffer);
+
         return;
     }
 
-    // A modest delay avoids flooding the screen when several items arrive at once.
-    nextNotificationAt = now + std::chrono::milliseconds(650);
+    LogMessage(
+        SPF_LOG_INFO,
+        "[AP UI] SPF notification created successfully"
+    );
+
+    // Espacer les notifications pour éviter de saturer l'écran.
+    nextNotificationAt =
+        now + std::chrono::milliseconds(650);
 }
+
+
 static void OnRegisterUI(SPF_UI_API* ui)
 {
     if (!ui || !ui->UI_RegisterDrawCallbackWithFlags)
     {
-        LogMessage(SPF_LOG_ERROR, "[AP UI] SPF UI API or draw callback registration unavailable");
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP UI] SPF UI API or draw callback registration unavailable"
+        );
         return;
     }
 
@@ -3157,7 +3328,36 @@ static void OnRegisterUI(SPF_UI_API* ui)
         flags
     );
 
-    LogMessage(SPF_LOG_INFO, "[AP UI] Archipelago item notification overlay registered");
+    // S'assurer que la fenêtre de traitement reste visible.
+    if (ui->UI_GetWindowHandle && ui->UI_SetVisibility)
+    {
+        SPF_Window_Handle* window = ui->UI_GetWindowHandle(
+            PLUGIN_NAME,
+            UI_NOTIFICATION_WINDOW_ID
+        );
+
+        if (window)
+        {
+            ui->UI_SetVisibility(window, true);
+
+            LogMessage(
+                SPF_LOG_INFO,
+                "[AP UI] Notification pump window forced visible"
+            );
+        }
+        else
+        {
+            LogMessage(
+                SPF_LOG_ERROR,
+                "[AP UI] Could not retrieve notification pump window"
+            );
+        }
+    }
+
+    LogMessage(
+        SPF_LOG_INFO,
+        "[AP UI] Archipelago item notification overlay registered"
+    );
 }
 
 static void BuildManifest(
@@ -3178,15 +3378,27 @@ static void BuildManifest(
 
     api->Defaults_SetLogging(handle, "info", true);
     api->Policy_AddConfigurableSystem(handle, "ui");
+    //api->Defaults_AddWindow(
+    //    handle,
+    //    UI_NOTIFICATION_WINDOW_ID,
+    //    true,   // visible: the invisible draw callback must run every frame
+    //    false,  // interactive: this window is only a notification pump
+    //    0.0f, 0.0f, 1.0f, 1.0f,
+    //    false,
+    //    false
+    //);
+
     api->Defaults_AddWindow(
         handle,
         UI_NOTIFICATION_WINDOW_ID,
-        true,   // visible: the invisible draw callback must run every frame
-        false,  // interactive: this window is only a notification pump
-        0.0f, 0.0f, 1.0f, 1.0f,
+        true,   // Toujours visible par défaut
+        false,  // Non interactive
+        0, 0,   // Position
+        400, 300, // Dimensions
         false,
         false
     );
+
     api->Policy_AddRequiredHook(handle, "GameConsole");
 }
 

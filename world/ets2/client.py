@@ -113,6 +113,7 @@ class ETS2Context(CommonContext):
         self.session_key: str | None = None
         self.session_state: dict[str, Any] | None = None
         self.city_discovery_radius = 1000
+        self.delivery_location_count = 2
         self._item_queue: asyncio.Queue[tuple[str, int, NetworkItem]] = asyncio.Queue()
         self._item_buffer: dict[tuple[str, int], NetworkItem] = {}
         self._item_worker_task: asyncio.Task[None] | None = None
@@ -158,16 +159,42 @@ class ETS2Context(CommonContext):
         """Called by CommonClient after its built-in packet processing."""
         if cmd == "Connected":
             slot_data = args.get("slot_data", {})
+
             if isinstance(slot_data, dict):
+                # Rayon de découverte des villes.
                 raw_radius = slot_data.get("city_discovery_radius", 1000)
+
                 try:
                     radius = int(raw_radius)
                 except (TypeError, ValueError):
                     radius = 1000
+
                 self.city_discovery_radius = min(5000, max(100, radius))
+
+                # Nombre de Locations de livraison.
+                raw_delivery_count = slot_data.get("delivery_location_count", 2)
+
+                try:
+                    delivery_count = int(raw_delivery_count)
+                except (TypeError, ValueError):
+                    delivery_count = 2
+
+                self.delivery_location_count = min(1000, max(0, delivery_count))
+
             else:
                 self.city_discovery_radius = 1000
-            logger.info("ETS2 city discovery radius from slot YAML: %s m", self.city_discovery_radius)
+                self.delivery_location_count = 2
+
+            logger.info(
+                "ETS2 city discovery radius from slot YAML: %s m",
+                self.city_discovery_radius
+            )
+
+            logger.info(
+                "ETS2 delivery Location count from slot YAML: %s",
+                self.delivery_location_count
+            )
+
             # Le plugin SPF a pu effectuer son handshake avant la connexion au slot.
             # Lui transmettre donc les options dès réception du paquet Connected.
             self._schedule(self.bridge.send_settings(), "send ETS2 slot settings")

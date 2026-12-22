@@ -147,6 +147,7 @@ class LocalBridge:
                 "archipelago_connected": self.context.is_archipelago_connected,
                 "session_id": self.context.session_id,
                 "city_discovery_radius": int(self.context.city_discovery_radius),
+                "delivery_location_count": int(self.context.delivery_location_count),
                 "player_name": self.context.player_name,
             }, writer)
             logger.info("SPF plugin handshake completed")
@@ -202,12 +203,15 @@ class LocalBridge:
 
     async def send_settings(self) -> None:
         """Push current slot settings to an already-connected SPF plugin."""
+
         if not self.connected.is_set() or self.writer is None:
             return
+
         await self._send({
             "type": "settings",
             "session_id": self.context.session_id,
             "city_discovery_radius": int(self.context.city_discovery_radius),
+            "delivery_location_count": int(self.context.delivery_location_count),
             "player_name": self.context.player_name,
         })
 

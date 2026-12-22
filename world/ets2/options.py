@@ -11,6 +11,15 @@ class FillEmptyLocationsWithTemporaryJobs(Toggle):
     display_name = "Fill Empty Locations With Temporary Quick Jobs"
 
 
+class PermanentQuickJobCount(Range):
+    """Number of Permanent Quick Job items included in the generated item pool."""
+
+    display_name = "Number of Permanent Quick Jobs"
+    range_start = 0
+    range_end = 20
+    default = 5
+
+
 class CityDiscoveryRadius(Range):
     """Distance from a city centre at which ETS2 marks the city discovered for Archipelago."""
 
@@ -19,8 +28,18 @@ class CityDiscoveryRadius(Range):
     range_end = 5000
     default = 1000
 
+class DeliveryLocationCount(Range):
+    """Number of delivery Locations available in the Archipelago World."""
+
+    display_name = "Number of Delivery Locations"
+    range_start = 0
+    range_end = 1000
+    default = 2
+
 
 @dataclass
 class ETS2Options(PerGameCommonOptions):
     fill_empty_locations_with_temporary_jobs: FillEmptyLocationsWithTemporaryJobs
+    permanent_quick_job_count: PermanentQuickJobCount
     city_discovery_radius: CityDiscoveryRadius
+    delivery_location_count: DeliveryLocationCount

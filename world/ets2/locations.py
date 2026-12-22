@@ -1,3 +1,4 @@
+
 """Location definitions for ETS2 delivery and base-game city checks."""
 
 from __future__ import annotations
@@ -9,17 +10,26 @@ from .config import GAME_NAME
 from .regions import ORIGIN_REGION_NAME
 
 
-# Preserve the two original smoke-test Location IDs.
-LOCATION_ID_BASE = 0x455453330000  # distinct "ETS" marker for Location IDs
+# Preserve the original delivery Location IDs.
+LOCATION_ID_BASE = 0x455453330000
+
+MAX_DELIVERY_LOCATIONS = 20
+
+# Delivery Locations available in the World.
+DELIVERY_LOCATION_NAMES = [
+    f"Delivery {index}"
+    for index in range(1, MAX_DELIVERY_LOCATIONS + 1)
+]
 
 LOCATION_NAME_TO_ID: dict[str, int] = {
-    "Test Delivery 1": LOCATION_ID_BASE + 1,
-    "Test Delivery 2": LOCATION_ID_BASE + 2,
+    name: LOCATION_ID_BASE + index
+    for index, name in enumerate(DELIVERY_LOCATION_NAMES, start=1)
 }
 
-# Allocate city IDs from a separate offset so the existing delivery IDs stay
-# unchanged. Names and IDs must remain stable once seeds are published.
+
+# Allocate city IDs from a separate offset.
 CITY_LOCATION_ID_OFFSET = 0x100
+
 for index, city_name in enumerate(BASE_GAME_CITIES):
     LOCATION_NAME_TO_ID[city_location_name(city_name)] = (
         LOCATION_ID_BASE + CITY_LOCATION_ID_OFFSET + index
@@ -31,10 +41,34 @@ class ETS2Location(Location):
 
 
 def create_locations(world) -> None:
-    """Add the two delivery test checks and one check for each base-game city."""
+    """Add configured delivery checks and all base-game city checks."""
+
     career_region = world.get_region(ORIGIN_REGION_NAME)
 
-    for location_name, location_id in LOCATION_NAME_TO_ID.items():
+    delivery_count = int(
+        world.options.delivery_location_count.value
+    )
+
+    # Only create the number of delivery Locations selected in the YAML.
+    for location_name in DELIVERY_LOCATION_NAMES[:delivery_count]:
         career_region.locations.append(
-            ETS2Location(world.player, location_name, location_id, career_region)
+            ETS2Location(
+                world.player,
+                location_name,
+                LOCATION_NAME_TO_ID[location_name],
+                career_region
+            )
+        )
+
+    # City Locations are always created.
+    for city_name in BASE_GAME_CITIES:
+        location_name = city_location_name(city_name)
+
+        career_region.locations.append(
+            ETS2Location(
+                world.player,
+                location_name,
+                LOCATION_NAME_TO_ID[location_name],
+                career_region
+            )
         )

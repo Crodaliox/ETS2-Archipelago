@@ -44,5 +44,6 @@ class ETS2World(World):
         """Expose runtime settings needed by the ETS2 SPF plugin."""
         return {
             "city_discovery_radius": int(self.options.city_discovery_radius.value),
+            "delivery_location_count": self.options.delivery_location_count.value,
         }
 
