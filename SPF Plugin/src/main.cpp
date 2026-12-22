@@ -466,6 +466,7 @@ static std::string NormalizeCityKey(const std::string& value)
     else if (normalized == "koln") normalized = "koeln";
     else if (normalized == "munchen") normalized = "muenchen";
     else if (normalized == "nurnberg") normalized = "nuernberg";
+    else if (normalized == "osnabruck") normalized = "osnabrueck"; // token SCS @@osnabruck@@ -> Osnabrück
     else if (normalized == "zurich") normalized = "zuerich";
     // Noms internes SCS parfois plus courts que le nom de Location AP.
     else if (normalized == "klagenfurt") normalized = "klagenfurt am worthersee";
