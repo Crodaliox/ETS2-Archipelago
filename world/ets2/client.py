@@ -88,28 +88,28 @@ class ETS2CommandProcessor(ClientCommandProcessor):
         bridge = ctx.bridge
 
         ap_state = (
-            "CONNECTE"
+            "CONNECTED"
             if ctx.is_archipelago_connected
-            else "NON CONNECTE"
+            else "NOT CONNECTED"
         )
 
         bridge_state = (
-            "CONNECTE"
+            "CONNECTED"
             if bridge.connected.is_set()
-            else "EN ATTENTE DU PLUGIN SPF"
+            else "WAITING FOR SPF PLUGIN"
         )
 
         self.output("========== ETS2 ARCHIPELAGO ==========")
-        self.output(f"Serveur Archipelago : {ap_state}")
-        self.output(f"Bridge SPF : {bridge_state}")
-        self.output(f"Adresse du bridge : {bridge.host}:{bridge.port}")
+        self.output(f"Archipelago server: {ap_state}")
+        self.output(f"SPF bridge: {bridge_state}")
+        self.output(f"Bridge address: {bridge.host}:{bridge.port}")
 
         if not bridge.connected.is_set():
             self.output("")
-            self.output("Pour connecter ETS2 :")
-            self.output("1. Lancer ETS2 avec SPF Framework.")
-            self.output("2. Verifier que ETS2Archipelago est active.")
-            self.output("3. Le plugin se connectera automatiquement au bridge.")
+            self.output("To connect ETS2:")
+            self.output("1. Launch ETS2 with SPF Framework.")
+            self.output("2. Make sure the ETS2Archipelago plugin is enabled.")
+            self.output("3. The plugin will connect automatically to the local bridge.")
 
         self.output("======================================")
 
@@ -188,7 +188,7 @@ class ETS2Context(CommonContext):
             slot_data = args.get("slot_data", {})
 
             if isinstance(slot_data, dict):
-                # Rayon de découverte des villes.
+                # City discovery radius.
                 raw_radius = slot_data.get("city_discovery_radius", 1000)
 
                 try:
@@ -198,7 +198,7 @@ class ETS2Context(CommonContext):
 
                 self.city_discovery_radius = min(5000, max(100, radius))
 
-                # Nombre de Locations de livraison.
+                # Number of delivery Locations.
                 raw_delivery_count = slot_data.get("delivery_location_count", 2)
 
                 try:
@@ -222,8 +222,8 @@ class ETS2Context(CommonContext):
                 self.delivery_location_count
             )
 
-            # Le plugin SPF a pu effectuer son handshake avant la connexion au slot.
-            # Lui transmettre donc les options dès réception du paquet Connected.
+            # The SPF plugin may have completed its handshake before the Archipelago slot connection.
+            # Send the slot settings as soon as the Connected packet is received.
             self._schedule(self.bridge.send_settings(), "send ETS2 slot settings")
 
             plain_identity, self.session_id = self._make_session_identity()
@@ -244,22 +244,22 @@ class ETS2Context(CommonContext):
 
             logger.info("")
             logger.info("============================================================")
-            logger.info("[ARCHIPELAGO] CONNEXION AU SERVEUR REUSSIE")
-            logger.info("[ARCHIPELAGO] Joueur : %s", self.player_name)
-            logger.info("[ARCHIPELAGO] Session : %s", self.session_id)
+            logger.info("[ARCHIPELAGO] SUCCESSFULLY CONNECTED TO SERVER")
+            logger.info("[ARCHIPELAGO] Player: %s", self.player_name)
+            logger.info("[ARCHIPELAGO] Session: %s", self.session_id)
 
             if self.bridge.connected.is_set():
-                logger.info("[ETS2 BRIDGE] Bridge SPF : CONNECTE")
-                logger.info("[ETS2] Toutes les connexions sont operationnelles.")
+                logger.info("[ETS2 BRIDGE] SPF bridge: CONNECTED")
+                logger.info("[ETS2] All connections are operational.")
             else:
-                logger.warning("[ETS2 BRIDGE] Bridge SPF : EN ATTENTE")
+                logger.warning("[ETS2 BRIDGE] SPF bridge: WAITING FOR PLUGIN")
                 logger.info("")
-                logger.info("POUR CONNECTER EURO TRUCK SIMULATOR 2 :")
-                logger.info("1. Lancer ETS2.")
-                logger.info("2. Verifier que SPF Framework est actif.")
-                logger.info("3. Verifier que le plugin ETS2ArchipelagoTelemetry est active.")
-                logger.info("Le plugin se connectera automatiquement au bridge local.")
-                logger.info("Adresse : %s:%s", self.bridge.host, self.bridge.port)
+                logger.info("TO CONNECT EURO TRUCK SIMULATOR 2:")
+                logger.info("1. Launch ETS2.")
+                logger.info("2. Make sure SPF Framework is running.")
+                logger.info("3. Make sure the ETS2ArchipelagoTelemetry plugin is enabled.")
+                logger.info("The plugin will automatically connect to the local bridge.")
+                logger.info("Bridge address: %s:%s", self.bridge.host, self.bridge.port)
 
             logger.info("============================================================")
             logger.info("")

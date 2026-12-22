@@ -40,21 +40,21 @@ class LocalBridge:
         )
 
         logger.info("============================================================")
-        logger.info("[ETS2 BRIDGE] BRIDGE LOCAL DEMARRE")
+        logger.info("[ETS2 BRIDGE] LOCAL BRIDGE STARTED")
 
         sockets = self.server.sockets or []
         bound = ", ".join(str(sock.getsockname()) for sock in sockets)
 
-        logger.info("[ETS2 BRIDGE] En ecoute sur : %s", bound)
-        logger.info("[ETS2 BRIDGE] En attente du plugin SPF d'Euro Truck Simulator 2.")
+        logger.info("[ETS2 BRIDGE] Listening on: %s", bound)
+        logger.info("[ETS2 BRIDGE] Waiting for the Euro Truck Simulator 2 SPF plugin.")
         logger.info("")
-        logger.info("[ETS2 BRIDGE] POUR CONNECTER ETS2 :")
-        logger.info("1. Laisser ce client Archipelago ouvert.")
-        logger.info("2. Lancer Euro Truck Simulator 2 avec SPF Framework.")
-        logger.info("3. Une fois Euro truck simulator 2 lancé, appuyer sur la touche 'suppr' pour ouvrir la console")
-        logger.info("4. Verifier que le plugin ETS2Archipelago est active dans l'onglet 'plugin'")
-        logger.info("4. Le plugin si il est active se connectera automatiquement a %s:%s.", self.host, self.port)
-        logger.info("Pour vérifier que la connexion est bien effectué, renseigner la commande /bridge")
+        logger.info("[ETS2 BRIDGE] TO CONNECT ETS2:")
+        logger.info("1. Keep this Archipelago client running.")
+        logger.info("2. Launch Euro Truck Simulator 2 with SPF Framework.")
+        logger.info("3. Once ETS2 is running, press the Delete key to open the console.")
+        logger.info("4. Make sure the ETS2Archipelago plugin is enabled in the Plugins tab.")
+        logger.info("5. If enabled, the plugin will automatically connect to %s:%s.", self.host, self.port)
+        logger.info("To verify the connection, enter /bridge in the Archipelago client console.")
         logger.info("============================================================")
 
     async def stop(self) -> None:
@@ -143,8 +143,8 @@ class LocalBridge:
                 pass
 
             if was_current_connection:
-                logger.warning("[ETS2 BRIDGE] PLUGIN SPF DECONNECTE")
-                logger.info("[ETS2 BRIDGE] En attente d'une nouvelle connexion d'ETS2.")
+                logger.warning("[ETS2 BRIDGE] SPF PLUGIN DISCONNECTED")
+                logger.info("[ETS2 BRIDGE] Waiting for ETS2 to reconnect.")
 
     async def _handle_message(self, message: dict[str, Any], writer: asyncio.StreamWriter) -> None:
         kind = message.get("type")
@@ -154,7 +154,7 @@ class LocalBridge:
 
             if version != BRIDGE_PROTOCOL_VERSION:
                 logger.error(
-                    "[ETS2 BRIDGE] ERREUR : version de protocole incompatible "
+                    "[ETS2 BRIDGE] ERROR: Incompatible protocol version "
                     "| Plugin=%r | Client=%r",
                     version,
                     BRIDGE_PROTOCOL_VERSION,
@@ -169,7 +169,7 @@ class LocalBridge:
                 writer.close()
                 return
 
-            # Envoyer le welcome avant de déclarer le bridge connecté.
+            # Send the welcome message before marking the bridge as connected.
             await self._send({
                 "type": "welcome",
                 "protocol": BRIDGE_PROTOCOL_VERSION,
@@ -183,15 +183,17 @@ class LocalBridge:
             self.connected.set()
 
             logger.info("============================================================")
-            logger.info("[ETS2 BRIDGE] BRIDGE CONNECTE AVEC SUCCES")
-            logger.info("[ETS2 BRIDGE] Plugin SPF connecte sur %s:%s.", self.host, self.port)
+            logger.info("[ETS2 BRIDGE] BRIDGE CONNECTED SUCCESSFULLY")
+            logger.info("[ETS2 BRIDGE] SPF plugin connected at %s:%s.", self.host, self.port)
 
             if self.context.is_archipelago_connected:
-                logger.info("[ETS2 BRIDGE] Serveur Archipelago : CONNECTE")
-                logger.info("[ETS2 BRIDGE] ETS2 et Archipelago peuvent communiquer.")
+                logger.info("[ETS2 BRIDGE] Archipelago server: CONNECTED")
+                logger.info("[ETS2 BRIDGE] ETS2 and Archipelago can now communicate.")
             else:
-                logger.warning("[ETS2 BRIDGE] Le plugin ETS2 est connecte, mais aucun slot Archipelago n'est connecte.")
-                logger.info("Utiliser /connect host:port pour rejoindre le serveur Archipelago.")
+                logger.warning(
+                    "[ETS2 BRIDGE] The ETS2 plugin is connected, but no Archipelago slot is connected."
+                )
+                logger.info("Use /connect host:port to connect to the Archipelago server.")
 
             logger.info("============================================================")
             return

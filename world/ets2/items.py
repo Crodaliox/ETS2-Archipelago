@@ -111,19 +111,19 @@ def create_item(world: ETS2World, name: str) -> ETS2Item:
 def create_items(world: ETS2World) -> None:
     """Create configured rewards and fill the remaining locations."""
 
-    # Nombre de Permanent Quick Jobs défini dans le YAML.
+    # Number of Permanent Quick Jobs configured in the YAML.
     permanent_job_count = int(
         world.options.permanent_quick_job_count.value
     )
 
-    # Récompenses fixes.
+    # Fixed rewards.
     fixed_item_names = [
         "Temporary Quick Job",
         *("Permanent Quick Job" for _ in range(permanent_job_count)),
         *SUPPORTED_TRUCK_ITEM_NAMES,
     ]
 
-    # Vérifier que le nombre d'objets ne dépasse pas le nombre de locations.
+    # Make sure the number of items does not exceed the number of locations.
     actual_location_count = len(
         world.get_region(ORIGIN_REGION_NAME).locations
     )
@@ -134,16 +134,16 @@ def create_items(world: ETS2World) -> None:
         raise ValueError(
             f"ETS2 has {len(fixed_item_names)} fixed items "
             f"(including {permanent_job_count} Permanent Quick Jobs) "
-            f"but only {len(ORIGIN_REGION_NAME)} locations. "
+            f"but only {actual_location_count} locations. "
             "Reduce the number of Permanent Quick Jobs or add more locations."
         )
 
-    # Ajouter les récompenses fixes.
+    # Add the fixed rewards.
     world.multiworld.itempool.extend(
         world.create_item(name) for name in fixed_item_names
     )
 
-    # Remplir les emplacements restants.
+    # Fill the remaining locations.
     use_temporary_jobs = bool(
         world.options.fill_empty_locations_with_temporary_jobs
     )
