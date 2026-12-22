@@ -121,6 +121,25 @@ class ETS2Context(CommonContext):
     def is_archipelago_connected(self) -> bool:
         return bool(self.server and self.server.socket and self.server.socket.open and self.slot is not None)
 
+    @property
+    def player_name(self) -> str:
+        """Return the connected Archipelago slot name for the in-game overlay."""
+        slot_id = self.slot
+        if slot_id is not None:
+            try:
+                slot_info = self.slot_info.get(slot_id)
+                slot_name = getattr(slot_info, "name", None)
+                if isinstance(slot_name, str) and slot_name.strip():
+                    return slot_name.strip()
+            except (AttributeError, TypeError):
+                pass
+
+        # Before the Connected packet, auth is the best available fallback.
+        auth_name = getattr(self, "auth", None)
+        if isinstance(auth_name, str) and auth_name.strip():
+            return auth_name.strip()
+        return "Archipelago"
+
     async def server_auth(self, password_requested: bool = False) -> None:
         if password_requested and not self.password:
             await super().server_auth(password_requested)
@@ -248,6 +267,45 @@ class ETS2Context(CommonContext):
             pass
         return f"Unknown item #{item.item}"
 
+    def _item_source_details(self, item: NetworkItem) -> tuple[str, str]:
+        """Resolve an item's source player and source location for in-game notifications."""
+        source_player_name = ""
+        source_location_name = ""
+        source_game = ""
+
+        try:
+            source_slot = self.slot_info.get(int(item.player))
+        except (AttributeError, TypeError, ValueError):
+            source_slot = None
+
+        if source_slot is not None:
+            candidate_name = getattr(source_slot, "name", None)
+            if isinstance(candidate_name, str):
+                source_player_name = candidate_name.strip()
+
+            candidate_game = getattr(source_slot, "game", None)
+            if isinstance(candidate_game, str):
+                source_game = candidate_game
+
+        try:
+            source_location_id = int(item.location)
+        except (TypeError, ValueError):
+            source_location_id = 0
+
+        if source_location_id <= 0:
+            # Archipelago uses location 0 for source-less / starting inventory items.
+            source_location_name = "Starting inventory"
+        elif source_game:
+            try:
+                game_locations = self.location_names.get(source_game, {})
+                candidate_location = game_locations.get(source_location_id)
+                if candidate_location:
+                    source_location_name = str(candidate_location)
+            except (AttributeError, TypeError):
+                pass
+
+        return source_player_name, source_location_name
+
     async def _item_worker(self) -> None:
         while not self.exit_event.is_set():
             session_key, index, item = await self._item_queue.get()
@@ -286,6 +344,7 @@ class ETS2Context(CommonContext):
             return
 
         item_name = self._item_name(item)
+        source_player_name, source_location_name = self._item_source_details(item)
         payload = {
             "type": "received_item",
             "protocol": 1,
@@ -296,6 +355,8 @@ class ETS2Context(CommonContext):
             "item_kind": ITEM_KIND_BY_NAME.get(item_name),
             "source_player": int(item.player),
             "source_location": int(item.location),
+            "source_player_name": source_player_name,
+            "source_location_name": source_location_name,
             "flags": int(item.flags),
         }
 

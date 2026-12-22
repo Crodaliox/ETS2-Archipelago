@@ -18,6 +18,9 @@ if TYPE_CHECKING:
 ITEM_ID_BASE = 0x455453320000  # "ETS2" marker in hexadecimal
 
 # Human-readable Archipelago item name -> bridge item_kind expected by main.cpp.
+# Keep all 26 entries here so their numeric IDs never shift. Four brand-only
+# commands are retained for compatibility with old seeds, but are no longer
+# placed in newly generated item pools (see BRAND_ONLY_TRUCK_ITEMS below).
 TRUCK_ITEM_KIND_BY_NAME: dict[str, str] = {
     "Truck: DAF": "truck_daf",
     "Truck: DAF 2021": "truck_daf_2021",
@@ -47,7 +50,23 @@ TRUCK_ITEM_KIND_BY_NAME: dict[str, str] = {
     "Truck: Volvo FH 2024": "truck_volvo_fh_2024",
 }
 
-# Keep these two names and IDs stable for compatibility with the current C++ client.
+# These commands identify only a manufacturer, not a specific truck model.
+# The user has tested at least `cheat truck iveco` and found no in-game effect.
+# Exclude all four equivalent brand-only rewards from new seeds.
+BRAND_ONLY_TRUCK_ITEMS = {
+    "Truck: DAF",
+    "Truck: Iveco",
+    "Truck: MAN",
+    "Truck: Mercedes-Benz",
+}
+
+# Only these model-specific truck rewards are added to newly generated pools.
+SUPPORTED_TRUCK_ITEM_NAMES = tuple(
+    name for name in TRUCK_ITEM_KIND_BY_NAME
+    if name not in BRAND_ONLY_TRUCK_ITEMS
+)
+
+# Keep the original item IDs, including the four legacy brand-only entries.
 ITEM_NAME_TO_ID: dict[str, int] = {
     "Temporary Quick Job": ITEM_ID_BASE + 1,
     "Permanent Quick Job": ITEM_ID_BASE + 2,
@@ -69,6 +88,8 @@ class ETS2Item(Item):
 ITEM_CLASSIFICATIONS: dict[str, ItemClassification] = {
     "Temporary Quick Job": ItemClassification.progression,
     "Permanent Quick Job": ItemClassification.progression,
+    # Keep classifications for legacy IDs so previously generated seeds remain
+    # representable by the World data package.
     **{name: ItemClassification.progression for name in TRUCK_ITEM_KIND_BY_NAME},
     "Nothing": ItemClassification.filler,
 }
@@ -88,14 +109,15 @@ def create_item(world: ETS2World, name: str) -> ETS2Item:
 def create_items(world: ETS2World) -> None:
     """Create fixed rewards and top up the pool to match this world's locations.
 
-    If the YAML option is enabled, missing slots become Temporary Quick Jobs.
-    Otherwise they become neutral Nothing filler items, so generation still
-    succeeds without granting additional Quick Job slots.
+    Brand-only truck commands are no longer awarded by newly generated seeds.
+    Their IDs are preserved above to avoid shifting any already-published IDs.
+    If the YAML option is enabled, missing slots become Temporary Quick Jobs;
+    otherwise they become neutral Nothing filler items.
     """
     fixed_item_names = [
         "Temporary Quick Job",
         "Permanent Quick Job",
-        *TRUCK_ITEM_KIND_BY_NAME.keys(),
+        *SUPPORTED_TRUCK_ITEM_NAMES,
     ]
     world.multiworld.itempool.extend(
         world.create_item(name) for name in fixed_item_names

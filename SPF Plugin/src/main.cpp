@@ -15,6 +15,7 @@
 #include <SPF_Formatting_API.h>
 #include <SPF_Hooks_API.h>
 #include <SPF_GameConsole_API.h>
+#include <SPF_UI_API.h>
 
 #include <cstring>
 #include <cstdint>
@@ -187,12 +188,29 @@ static std::condition_variable g_bridgeWaitCv;
 
 static std::mutex g_spfLogMutex;
 
+// ============================================================
+// ARCHIPELAGO ITEM NOTIFICATIONS
+// ============================================================
+// Bridge/network callbacks only enqueue text. UI_ShowNotification is called
+// from the SPF UI draw callback, never from the TCP worker thread.
+static std::mutex g_apPlayerNameMutex;
+static std::string g_apPlayerName = "Archipelago";
+static std::mutex g_uiNotificationMutex;
+static std::deque<std::string> g_pendingUiNotifications;
+static constexpr size_t MAX_PENDING_UI_NOTIFICATIONS = 32;
+static constexpr const char* UI_NOTIFICATION_WINDOW_ID = "NotificationPump";
+
 // Forward declarations shared by the bridge and telemetry handlers.
 static void SetQuickJobsDisplayLimit(int64_t newLimit);
 static bool SavePluginState();
 static bool LoadPluginStateForSession(const std::string& sessionId);
 static void LoadLastPluginSession();
 static void HandleLocationAck(const std::string& message);
+static void QueueReceivedItemNotification(
+    const std::string& itemName,
+    const std::string& sourcePlayerName,
+    const std::string& sourceLocationName
+);
 static bool HandleReceivedItem(const std::string& message, SOCKET socketHandle);
 static void ProcessPendingTruckRewards();
 static void QueueCityDiscoveryLocationCheck(const std::string& cityName);
@@ -469,7 +487,7 @@ static std::string NormalizeCityKey(const std::string& value)
     else if (normalized == "osnabruck") normalized = "osnabrueck"; // token SCS @@osnabruck@@ -> Osnabrück
     else if (normalized == "zurich") normalized = "zuerich";
     // Noms internes SCS parfois plus courts que le nom de Location AP.
-    else if (normalized == "klagenfurt") normalized = "klagenfurt am woerthersee";
+    else if (normalized == "klagenfurt") normalized = "klagenfurt am worthersee";
     else if (normalized == "frankfurt") normalized = "frankfurt am main";
     else if (normalized == "newcastle") normalized = "newcastle upon tyne";
     else if (normalized == "brussels") normalized = "brussel";
@@ -499,45 +517,22 @@ static std::string ReadCityName(uint32_t cityIndex)
     if (!g_gameWorldAPI)
         return {};
 
-    // Priorité au nom interne/stable : les noms localisés peuvent varier selon
-    // la langue du jeu et ne doivent pas décider de la correspondance AP.
-    std::string stableName;
-    if (g_gameWorldAPI->GW_GetCityName)
-    {
-        char buffer[256]{};
-        const int result = g_gameWorldAPI->GW_GetCityName(
-            cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
-        buffer[sizeof(buffer) - 1] = '\0';
-        if (result >= 0 && buffer[0] != '\0')
-        {
-            stableName = buffer;
-            if (GetCanonicalBaseGameCity(stableName))
-                return stableName;
-        }
-    }
-
-    // Repli sur le nom localisé uniquement si le nom stable ne correspond pas.
-    std::string localizedName;
+    char buffer[256]{};
     if (g_gameWorldAPI->GW_GetCityNameLocalized)
     {
-        char buffer[256]{};
-        const int result = g_gameWorldAPI->GW_GetCityNameLocalized(
+        const int localizedResult = g_gameWorldAPI->GW_GetCityNameLocalized(
             cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
         buffer[sizeof(buffer) - 1] = '\0';
-        if (result >= 0 && buffer[0] != '\0')
-        {
-            localizedName = buffer;
-            if (GetCanonicalBaseGameCity(localizedName))
-                return localizedName;
-        }
+        if (localizedResult >= 0 && buffer[0] != '\0')
+            return std::string(buffer);
     }
 
-    // Conserver le nom brut pour que les villes non reconnues soient visibles
-    // dans les logs de diagnostic au lieu de les masquer.
-    if (!stableName.empty())
-        return stableName;
-    if (!localizedName.empty())
-        return localizedName;
+    std::memset(buffer, 0, sizeof(buffer));
+    const int result = g_gameWorldAPI->GW_GetCityName(
+        cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
+    buffer[sizeof(buffer) - 1] = '\0';
+    if (result >= 0 && buffer[0] != '\0')
+        return std::string(buffer);
 
     char fallback[48]{};
     std::snprintf(fallback, sizeof(fallback), "city_index_%u", cityIndex);
@@ -593,14 +588,6 @@ static bool RefreshCityCache()
             city.supportedByWorld = true;
             ++mapped;
         }
-        else
-        {
-            char line[320]{};
-            std::snprintf(line, sizeof(line),
-                "[CITY MAP] No AP location mapping | index=%u | uid=%u | game_name='%s'",
-                index, city.uid, city.rawName.c_str());
-            LogMessage(SPF_LOG_WARN, line);
-        }
 
         float x = 0.0f, y = 0.0f, z = 0.0f;
         city.hasPosition = city.uid != 0 && g_gameWorldAPI->GW_GetCityPosition(
@@ -635,9 +622,8 @@ static bool RefreshCityCache()
         {
             char line[320]{};
             std::snprintf(line, sizeof(line),
-                "[CITY DATA] %s | game_name='%s' | center=(%.1f, %.1f) | uid=%u",
-                city.canonicalName.c_str(), city.rawName.c_str(),
-                city.x, city.z, city.uid);
+                "[CITY DATA] %s | center=(%.1f, %.1f) | uid=%u",
+                city.canonicalName.c_str(), city.x, city.z, city.uid);
             LogMessage(SPF_LOG_INFO, line);
         }
     }
@@ -1548,6 +1534,68 @@ static void ApplyCityDiscoveryRadiusFromMessage(const std::string& message)
     }
 }
 
+static void ApplyPlayerNameFromMessage(const std::string& message)
+{
+    const std::string playerName = GetJsonStringField(message, "player_name");
+    if (playerName.empty())
+        return;
+
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_apPlayerNameMutex);
+        if (g_apPlayerName != playerName)
+        {
+            g_apPlayerName = playerName;
+            changed = true;
+        }
+    }
+
+    if (changed)
+    {
+        char buffer[256]{};
+        std::snprintf(buffer, sizeof(buffer),
+            "[AP UI] Player name received: %s", playerName.c_str());
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
+}
+
+static void EnqueueUiNotification(const std::string& notification)
+{
+    if (notification.empty())
+        return;
+
+    std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
+    // Bound memory if a large number of events arrive before the UI starts.
+    if (g_pendingUiNotifications.size() >= MAX_PENDING_UI_NOTIFICATIONS)
+        g_pendingUiNotifications.pop_front();
+
+    g_pendingUiNotifications.push_back(notification);
+}
+
+static void QueueReceivedItemNotification(
+    const std::string& itemName,
+    const std::string& sourcePlayerName,
+    const std::string& sourceLocationName
+)
+{
+    if (itemName.empty())
+        return;
+
+    // Keep this toast focused on the reward and its sender. A location check
+    // is a separate Archipelago event and does not necessarily award an item
+    // to the local player.
+    std::string notification = "**Item received**\n" + itemName;
+
+    if (!sourcePlayerName.empty())
+        notification += "\nFrom: " + sourcePlayerName;
+    else if (sourceLocationName == "Starting inventory")
+        notification += "\nFrom: Starting inventory";
+    else
+        notification += "\nFrom: Unknown sender";
+
+    EnqueueUiNotification(notification);
+}
+
 static bool GetJsonBoolField(
     const std::string& json,
     const char* field,
@@ -1656,7 +1704,7 @@ static void HandleLocationAck(const std::string& message)
     {
         LogMessage(
             SPF_LOG_INFO,
-            "[AP CHECK] Location accepted by Python"
+            "[AP CHECK] Location accepted by Python; no toast shown (item receipts have their own notification)"
         );
     }
     else if (found)
@@ -1686,6 +1734,12 @@ static bool HandleReceivedItem(
 
     const std::string itemKind =
         GetJsonStringField(message, "item_kind");
+    const std::string itemName =
+        GetJsonStringField(message, "item_name");
+    const std::string sourcePlayerName =
+        GetJsonStringField(message, "source_player_name");
+    const std::string sourceLocationName =
+        GetJsonStringField(message, "source_location_name");
 
     uint64_t protocolVersion = 0;
     uint64_t itemIndex = 0;
@@ -1870,6 +1924,20 @@ static bool HandleReceivedItem(
     );
 
     LogMessage(unsupported ? SPF_LOG_WARN : SPF_LOG_INFO, logBuffer);
+
+    // Show each newly received item only after its effect/cursor was persisted
+    // and item_ack was successfully sent. Retransmitted duplicates stay silent.
+    if (!duplicate)
+    {
+        const std::string displayItemName =
+            !itemName.empty() ? itemName :
+            (!itemKind.empty() ? itemKind : "Archipelago item");
+        QueueReceivedItemNotification(
+            displayItemName,
+            sourcePlayerName,
+            sourceLocationName
+        );
+    }
 
     return true;
 }
@@ -2127,6 +2195,7 @@ static void ArchipelagoBridgeWorker()
                     handshakeCompleted = true;
                     g_bridgeConnected.store(true);
                     ApplyCityDiscoveryRadiusFromMessage(line);
+                    ApplyPlayerNameFromMessage(line);
 
                     const std::string sessionId =
                         GetJsonStringField(line, "session_id");
@@ -2177,6 +2246,7 @@ static void ArchipelagoBridgeWorker()
                 if (messageType == "settings")
                 {
                     ApplyCityDiscoveryRadiusFromMessage(line);
+                    ApplyPlayerNameFromMessage(line);
                     const std::string settingsSessionId = GetJsonStringField(line, "session_id");
                     if (!settingsSessionId.empty())
                     {
@@ -3011,6 +3081,85 @@ static void OnUpdate()
 // PLUGIN MANIFEST
 // ============================================================
 
+static void DrawNotificationPump(SPF_UI_API* ui, void* /*userData*/)
+{
+    if (!ui || !ui->UI_ShowNotification)
+        return;
+
+    // STACK mode preserves each notification instead of replacing the one
+    // currently shown at the top of the screen.
+    static auto nextNotificationAt = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now < nextNotificationAt)
+        return;
+
+    std::string message;
+    {
+        std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
+        if (g_pendingUiNotifications.empty())
+            return;
+
+        message = std::move(g_pendingUiNotifications.front());
+        g_pendingUiNotifications.pop_front();
+    }
+
+    SPF_Notification_Params params{};
+    params.type = SPF_NOTIFICATION_SUCCESS;
+    params.message = message.c_str();
+    params.mode = SPF_NOTIF_MODE_STACK;
+    params.duration = 5.0f;
+    params.r = 0.0f;
+    params.g = 0.0f;
+    params.b = 0.0f;
+    params.a = 0.0f;
+    params.custom_icon = nullptr;
+
+    const SPF_Notification_Handle handle = ui->UI_ShowNotification(&params);
+    if (!handle)
+    {
+        // Do not lose a reward toast if SPF temporarily rejects the request.
+        {
+            std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
+            g_pendingUiNotifications.push_front(std::move(message));
+        }
+        nextNotificationAt = now + std::chrono::milliseconds(1500);
+        LogMessage(SPF_LOG_WARN, "[AP UI] SPF did not create the item notification; queued for retry");
+        return;
+    }
+
+    // A modest delay avoids flooding the screen when several items arrive at once.
+    nextNotificationAt = now + std::chrono::milliseconds(650);
+}
+static void OnRegisterUI(SPF_UI_API* ui)
+{
+    if (!ui || !ui->UI_RegisterDrawCallbackWithFlags)
+    {
+        LogMessage(SPF_LOG_ERROR, "[AP UI] SPF UI API or draw callback registration unavailable");
+        return;
+    }
+
+    const SPF_WindowFlags flags = static_cast<SPF_WindowFlags>(
+        SPF_WINDOW_FLAG_NO_TITLE_BAR |
+        SPF_WINDOW_FLAG_NO_RESIZE |
+        SPF_WINDOW_FLAG_NO_MOVE |
+        SPF_WINDOW_FLAG_NO_SCROLLBAR |
+        SPF_WINDOW_FLAG_NO_COLLAPSE |
+        SPF_WINDOW_FLAG_NO_BACKGROUND |
+        SPF_WINDOW_FLAG_NO_SAVED_SETTINGS |
+        SPF_WINDOW_FLAG_NO_MOUSE_INPUTS
+        );
+
+    ui->UI_RegisterDrawCallbackWithFlags(
+        PLUGIN_NAME,
+        UI_NOTIFICATION_WINDOW_ID,
+        DrawNotificationPump,
+        nullptr,
+        flags
+    );
+
+    LogMessage(SPF_LOG_INFO, "[AP UI] Archipelago item notification overlay registered");
+}
+
 static void BuildManifest(
     SPF_Manifest_Builder_Handle* handle,
     const SPF_Manifest_Builder_API* api
@@ -3028,6 +3177,16 @@ static void BuildManifest(
     );
 
     api->Defaults_SetLogging(handle, "info", true);
+    api->Policy_AddConfigurableSystem(handle, "ui");
+    api->Defaults_AddWindow(
+        handle,
+        UI_NOTIFICATION_WINDOW_ID,
+        true,   // visible: the invisible draw callback must run every frame
+        false,  // interactive: this window is only a notification pump
+        0.0f, 0.0f, 1.0f, 1.0f,
+        false,
+        false
+    );
     api->Policy_AddRequiredHook(handle, "GameConsole");
 }
 
@@ -3208,6 +3367,15 @@ static void OnUnload()
     g_quickJobsRowHook = nullptr;
     o_QuickJobsRowUpdate = nullptr;
 
+    {
+        std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
+        g_pendingUiNotifications.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_apPlayerNameMutex);
+        g_apPlayerName = "Archipelago";
+    }
+
     g_coreAPI = nullptr;
     g_loggerAPI = nullptr;
     g_formattingAPI = nullptr;
@@ -3240,7 +3408,7 @@ extern "C"
 
         exports->OnUpdate = OnUpdate;
 
-        exports->OnRegisterUI = nullptr;
+        exports->OnRegisterUI = OnRegisterUI;
         exports->OnSettingChanged = nullptr;
         exports->OnGameWorldReady = OnGameWorldReady;
         exports->OnLanguageChanged = nullptr;

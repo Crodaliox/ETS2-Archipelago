@@ -147,6 +147,7 @@ class LocalBridge:
                 "archipelago_connected": self.context.is_archipelago_connected,
                 "session_id": self.context.session_id,
                 "city_discovery_radius": int(self.context.city_discovery_radius),
+                "player_name": self.context.player_name,
             }, writer)
             logger.info("SPF plugin handshake completed")
             return
@@ -207,6 +208,7 @@ class LocalBridge:
             "type": "settings",
             "session_id": self.context.session_id,
             "city_discovery_radius": int(self.context.city_discovery_radius),
+            "player_name": self.context.player_name,
         })
 
     async def send_item_and_wait(self, payload: dict[str, Any]) -> None:
