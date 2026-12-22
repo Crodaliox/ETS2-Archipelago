@@ -1,24 +1,21 @@
-"""Minimal Archipelago World implementation for Euro Truck Simulator 2."""
+
+"""Archipelago World implementation for Euro Truck Simulator 2."""
 
 from worlds.AutoWorld import World
 
 from . import items, locations, regions, rules
 from .config import GAME_NAME
+from .options import ETS2Options
 from .web_world import ETS2WebWorld
 
 
 class ETS2World(World):
-    """A small developer-test World for the Euro Truck Simulator 2 integration.
-
-    This first version exists to validate World registration, seed generation,
-    datapackage IDs, and the Python client's Archipelago connection. Its two
-    delivery checks are placeholders, not the final gameplay check system.
-    """
+    """ETS2 World with base-game city checks and truck unlock rewards."""
 
     game = GAME_NAME
+    options_dataclass = ETS2Options
+    options: ETS2Options
     web = ETS2WebWorld()
-
-    # The prototype currently has a single starting region and no region graph.
     topology_present = False
     origin_region_name = regions.ORIGIN_REGION_NAME
 
@@ -39,6 +36,13 @@ class ETS2World(World):
         return items.create_item(self, name)
 
     def get_filler_item_name(self) -> str:
-        # Quick-job slots are stackable in the planned client implementation,
-        # so a repeated Temporary Quick Job is a valid replacement item.
-        return "Temporary Quick Job"
+        # Neutral filler avoids granting extra Quick Job slots simply because
+        # the city-check count exceeds the number of progression rewards.
+        return "Nothing"
+
+    def fill_slot_data(self) -> dict[str, int]:
+        """Expose runtime settings needed by the ETS2 SPF plugin."""
+        return {
+            "city_discovery_radius": int(self.options.city_discovery_radius.value),
+        }
+

@@ -1,4 +1,4 @@
-"""Local JSON/TCP bridge between the Archipelago Python world and the SPF plugin.
+"""Local JSON/TCP bridge between the Archipelago Python client and the SPF plugin.
 
 The bridge listens only on 127.0.0.1. Messages are newline-delimited UTF-8 JSON.
 See BRIDGE_PROTOCOL.md for the C++ side of the protocol.
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from CommonClient import logger
+import logging
 from typing import Any, TYPE_CHECKING
 
 from .config import BRIDGE_HOST, BRIDGE_PORT, BRIDGE_PROTOCOL_VERSION
@@ -16,7 +16,7 @@ from .config import BRIDGE_HOST, BRIDGE_PORT, BRIDGE_PROTOCOL_VERSION
 if TYPE_CHECKING:
     from .client import ETS2Context
 
-
+logger = logging.getLogger("ETS2Bridge")
 MAX_MESSAGE_BYTES = 64 * 1024
 
 
@@ -122,7 +122,7 @@ class LocalBridge:
                 await writer.wait_closed()
             except (ConnectionError, OSError):
                 pass
-            logger.info("SPF bridge world disconnected")
+            logger.info("SPF bridge client disconnected")
 
     async def _handle_message(self, message: dict[str, Any], writer: asyncio.StreamWriter) -> None:
         kind = message.get("type")
@@ -130,7 +130,7 @@ class LocalBridge:
         if kind == "hello":
             version = message.get("protocol")
             if version != BRIDGE_PROTOCOL_VERSION:
-                logger.error("SPF bridge protocol mismatch: plugin=%r world=%r", version, BRIDGE_PROTOCOL_VERSION)
+                logger.error("SPF bridge protocol mismatch: plugin=%r client=%r", version, BRIDGE_PROTOCOL_VERSION)
                 await self._send({
                     "type": "bridge_error",
                     "reason": "protocol_version_mismatch",
@@ -146,6 +146,7 @@ class LocalBridge:
                 "game": self.context.game,
                 "archipelago_connected": self.context.is_archipelago_connected,
                 "session_id": self.context.session_id,
+                "city_discovery_radius": int(self.context.city_discovery_radius),
             }, writer)
             logger.info("SPF plugin handshake completed")
             return
@@ -197,6 +198,16 @@ class LocalBridge:
             return
 
         logger.warning("Unknown SPF bridge message type: %r", kind)
+
+    async def send_settings(self) -> None:
+        """Push current slot settings to an already-connected SPF plugin."""
+        if not self.connected.is_set() or self.writer is None:
+            return
+        await self._send({
+            "type": "settings",
+            "session_id": self.context.session_id,
+            "city_discovery_radius": int(self.context.city_discovery_radius),
+        })
 
     async def send_item_and_wait(self, payload: dict[str, Any]) -> None:
         """Send one item reliably; retry after disconnect/timeout until C++ acknowledges it."""

@@ -9,9 +9,12 @@
 #include <SPF_Plugin.h>
 #include <SPF_Manifest_API.h>
 #include <SPF_Telemetry_API.h>
+#include <SPF_TelemetryData.h>
+#include <SPF_GameWorld_API.h>
 #include <SPF_Logger_API.h>
 #include <SPF_Formatting_API.h>
 #include <SPF_Hooks_API.h>
+#include <SPF_GameConsole_API.h>
 
 #include <cstring>
 #include <cstdint>
@@ -23,11 +26,14 @@
 #include <type_traits>
 #include <thread>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <condition_variable>
 #include <string>
 #include <vector>
 #include <utility>
 #include <deque>
+#include <set>
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -70,6 +76,51 @@ static QuickJobsRowUpdate_t o_QuickJobsRowUpdate = nullptr;
 static SPF_Hook_Handle* g_quickJobsRowHook = nullptr;
 
 // ============================================================
+// CITY DISCOVERY - REAL-TIME PROXIMITY
+// ============================================================
+// Archipelago rule: a city is considered discovered when the truck is at or
+// inside city_discovery_radius from its Game World centre (horizontal X/Z).
+// This is an Archipelago progression rule; it does not read ETS2's internal
+// visited-city flag or claim that ETS2 has displayed its own discovery popup.
+
+// Le rayon est fourni par les options de slot Archipelago (YAML).
+// Valeur de secours si le client Python n'est pas encore connecté.
+static std::atomic<double> g_cityDiscoveryRadiusMeters{ 1000.0 };
+static std::atomic<bool> g_cityDiscoveryRadiusReceived{ false };
+static std::atomic<bool> g_apSlotReady{ false };
+static constexpr double MIN_CITY_DISCOVERY_RADIUS_METERS = 100.0;
+static constexpr double MAX_CITY_DISCOVERY_RADIUS_METERS = 5000.0;
+
+static SPF_GameWorld_API* g_gameWorldAPI = nullptr;
+static SPF_Telemetry_Callback_Handle* g_truckDataCallback = nullptr;
+
+static std::atomic<double> g_truckX{ 0.0 };
+static std::atomic<double> g_truckZ{ 0.0 };
+static std::atomic<bool> g_hasTruckPosition{ false };
+
+struct CityProximityInfo
+{
+    uint32_t index = 0;
+    uint32_t uid = 0;
+    std::string rawName;
+    std::string canonicalName;
+    double x = 0.0;
+    double z = 0.0;
+    bool hasPosition = false;
+    bool supportedByWorld = false;
+    bool proximityTriggered = false;
+};
+
+static std::vector<CityProximityInfo> g_cities;
+static bool g_cityCacheReady = false;
+static std::chrono::steady_clock::time_point g_lastCityCacheAttempt{};
+static std::chrono::steady_clock::time_point g_lastCityRangeLog{};
+
+// Villes déjà attribuées pour la session Archipelago courante.
+// Protégé par g_progressMutex et sauvegardé dans le fichier de session.
+static std::set<std::string> g_discoveredCities;
+
+// ============================================================
 // QUICK JOBS PROGRESSION STATE
 // ============================================================
 
@@ -77,6 +128,14 @@ static SPF_Hook_Handle* g_quickJobsRowHook = nullptr;
 // Ces valeurs sont restaurées depuis le fichier de progression du slot.
 static int64_t g_permanentQuickJobs = 0;
 static int64_t g_temporaryQuickJobsAvailable = 0;
+
+// Récompenses camion reçues d'Archipelago mais pas encore exécutées.
+// Cette file est protégée par g_progressMutex et persistée avec la session.
+static std::deque<std::string> g_pendingTruckRewards;
+
+// Le monde doit être chargé et aucune mission ne doit être active
+// avant d'envoyer une commande "cheat truck".
+static std::atomic<bool> g_gameWorldReady{ false };
 
 // Etat précédent de SPF_JobData::on_job.
 static bool g_jobStateInitialized = false;
@@ -135,6 +194,14 @@ static bool LoadPluginStateForSession(const std::string& sessionId);
 static void LoadLastPluginSession();
 static void HandleLocationAck(const std::string& message);
 static bool HandleReceivedItem(const std::string& message, SOCKET socketHandle);
+static void ProcessPendingTruckRewards();
+static void QueueCityDiscoveryLocationCheck(const std::string& cityName);
+static void ProcessCityProximity();
+static void OnTruckData(const SPF_TruckData* truckData, void* userData);
+static bool RefreshCityCache();
+static void OnUpdate();
+static void OnGameWorldReady();
+static void OnWorldUnloaded();
 
 // ------------------------------------------------------------
 // LOGGING
@@ -161,6 +228,477 @@ static void QueueBridgeLog(
     LogMessage(level, message);
 }
 
+
+// ============================================================
+// TRUCK REWARD ITEM MAPPING
+// ============================================================
+
+// Convention côté client Python : item_kind = "truck_<truck_id>".
+// Les truck_id ci-dessous sont exactement les arguments acceptés par
+// la commande ETS2 "cheat truck <truck_id>".
+struct TruckItemMapping
+{
+    const char* itemKind;
+    const char* truckId;
+};
+
+static constexpr TruckItemMapping TRUCK_ITEM_MAPPINGS[] =
+{
+    { "truck_daf",                    "daf" },
+    { "truck_daf_2021",               "daf_2021" },
+    { "truck_daf_xd",                 "daf_xd" },
+    { "truck_daf_xf_electric",        "daf_xf_electric" },
+    { "truck_daf_xf_euro6",           "daf_xf_euro6" },
+    { "truck_iveco",                  "iveco" },
+    { "truck_iveco_h",                "iveco_h" },
+    { "truck_iveco_sway",             "iveco_sway" },
+    { "truck_man",                    "man" },
+    { "truck_man_tgx_2020",           "man_tgx_2020" },
+    { "truck_man_tgx_euro6",          "man_tgx_euro6" },
+    { "truck_mercedes",               "mercedes" },
+    { "truck_mercedes_actros_2014",   "mercedes_actros_2014" },
+    { "truck_renault_etech_t",        "renault_etech_t" },
+    { "truck_renault_m",              "renault_m" },
+    { "truck_renault_p",              "renault_p" },
+    { "truck_renault_t",              "renault_t" },
+    { "truck_scania_r",               "scania_r" },
+    { "truck_scania_r_2016",          "scania_r_2016" },
+    { "truck_scania_s_2016",          "scania_s_2016" },
+    { "truck_scania_s_2024e",         "scania_s_2024e" },
+    { "truck_scania_streamline",      "scania_streamline" },
+    { "truck_volvo_fh16",             "volvo_fh16" },
+    { "truck_volvo_fh16_2012",        "volvo_fh16_2012" },
+    { "truck_volvo_fh_2021",          "volvo_fh_2021" },
+    { "truck_volvo_fh_2024",          "volvo_fh_2024" },
+};
+
+static const char* GetTruckIdForItemKind(const std::string& itemKind)
+{
+    for (const auto& mapping : TRUCK_ITEM_MAPPINGS)
+    {
+        if (itemKind == mapping.itemKind)
+            return mapping.truckId;
+    }
+
+    return nullptr;
+}
+
+static bool IsKnownTruckId(const std::string& truckId)
+{
+    for (const auto& mapping : TRUCK_ITEM_MAPPINGS)
+    {
+        if (truckId == mapping.truckId)
+            return true;
+    }
+
+    return false;
+}
+
+// ============================================================
+// ETS2 BASE-GAME CITY MAPPING
+// ============================================================
+
+// Doit rester dans le même ordre que BASE_GAME_CITIES dans
+// worlds/ets2/cities.py. Les noms de Locations AP sont construits avec
+// le préfixe "City Discovered: ".
+static constexpr const char* BASE_GAME_CITIES[] =
+{
+    // Austria
+    "Graz",
+    "Innsbruck",
+    "Klagenfurt am Wörthersee",
+    "Linz",
+    "Salzburg",
+    "Wien",
+    // Belgium
+    "Antwerpen",
+    "Brussel",
+    "Liège",
+    // Czech Republic
+    "Brno",
+    "Praha",
+    // France
+    "Calais",
+    "Dijon",
+    "Lille",
+    "Lyon",
+    "Metz",
+    "Paris",
+    "Reims",
+    "Strasbourg",
+    // Germany
+    "Berlin",
+    "Bremen",
+    "Dortmund",
+    "Dresden",
+    "Duisburg",
+    "Düsseldorf",
+    "Erfurt",
+    "Frankfurt am Main",
+    "Hamburg",
+    "Hannover",
+    "Kassel",
+    "Kiel",
+    "Köln",
+    "Leipzig",
+    "Magdeburg",
+    "Mannheim",
+    "München",
+    "Nürnberg",
+    "Osnabrück",
+    "Rostock",
+    "Stuttgart",
+    "Travemünde",
+    // Italy
+    "Milano",
+    "Torino",
+    "Trieste",
+    "Venezia",
+    "Verona",
+    // Luxembourg
+    "Luxembourg",
+    // Netherlands
+    "Amsterdam",
+    "Eindhoven",
+    "Groningen",
+    "Rotterdam",
+    // Poland
+    "Poznań",
+    "Szczecin",
+    "Wrocław",
+    // Slovakia
+    "Bratislava",
+    // Switzerland
+    "Bern",
+    "Genève",
+    "Zürich",
+    // United Kingdom
+    "Aberdeen",
+    "Birmingham",
+    "Cambridge",
+    "Cardiff",
+    "Carlisle",
+    "Dover",
+    "Edinburgh",
+    "Felixstowe",
+    "Glasgow",
+    "Grimsby",
+    "Liverpool",
+    "London",
+    "Manchester",
+    "Newcastle upon Tyne",
+    "Plymouth",
+    "Sheffield",
+    "Southampton",
+    "Swansea"
+};
+
+static constexpr size_t BASE_GAME_CITY_COUNT =
+sizeof(BASE_GAME_CITIES) / sizeof(BASE_GAME_CITIES[0]);
+
+// Normalise les noms retournés par Game World. Certaines versions du jeu
+// renvoient des tokens localisables comme @@dortmund@@ au lieu de Dortmund.
+static void ReplaceAll(std::string& value, const std::string& from, const std::string& to)
+{
+    if (from.empty()) return;
+    size_t pos = 0;
+    while ((pos = value.find(from, pos)) != std::string::npos)
+    {
+        value.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+static std::string NormalizeCityKey(const std::string& value)
+{
+    std::string key = value;
+    if (key.size() >= 4 && key.compare(0, 2, "@@") == 0 &&
+        key.compare(key.size() - 2, 2, "@@") == 0)
+    {
+        key = key.substr(2, key.size() - 4);
+    }
+
+    // Unicode UTF-8 -> translittération stable pour les villes accentuées.
+    const std::pair<const char*, const char*> replacements[] = {
+        { "\xC3\xA4", "ae" },{ "\xC3\x84", "ae" },
+        { "\xC3\xB6", "oe" },{ "\xC3\x96", "oe" },
+        { "\xC3\xBC", "ue" },{ "\xC3\x9C", "ue" },
+        { "\xC3\x9F", "ss" },
+        { "\xC3\xA9", "e" },{ "\xC3\x89", "e" },
+        { "\xC3\xA8", "e" },{ "\xC3\xAA", "e" },
+        { "\xC3\xAB", "e" },{ "\xC3\xAE", "i" },
+        { "\xC3\xAF", "i" },{ "\xC3\xB4", "o" },
+        { "\xC3\xB9", "u" },{ "\xC3\xBB", "u" },
+        { "\xC3\xA0", "a" },{ "\xC3\xA2", "a" },
+        { "\xC3\xA7", "c" },
+        { "\xC5\x82", "l" },{ "\xC5\x81", "l" },
+        { "\xC5\x84", "n" },{ "\xC5\x83", "n" },
+        { "\xC5\x9B", "s" },{ "\xC5\x9A", "s" },
+        { "\xC5\xBA", "z" },{ "\xC5\xBB", "z" },
+        { "\xC5\xBC", "z" },{ "\xC5\xBD", "z" },
+        { "\xC4\x87", "c" },{ "\xC4\x86", "c" },
+        { "\xC5\x99", "r" },{ "\xC5\x98", "r" },
+        { "\xC5\xAF", "u" },{ "\xC5\xAE", "u" }
+    };
+    for (const auto& pair : replacements)
+        ReplaceAll(key, pair.first, pair.second);
+
+    std::string normalized;
+    normalized.reserve(key.size());
+    bool pendingSpace = false;
+    for (unsigned char ch : key)
+    {
+        if (ch == '-' || ch == '_' || std::isspace(ch))
+        {
+            pendingSpace = !normalized.empty();
+            continue;
+        }
+        if (pendingSpace)
+        {
+            normalized.push_back(' ');
+            pendingSpace = false;
+        }
+        normalized.push_back(static_cast<char>(std::tolower(ch)));
+    }
+
+    // Quelques identifiants internes SCS utilisent une orthographe simplifiée.
+    if (normalized == "dusseldorf") normalized = "duesseldorf";
+    else if (normalized == "koln") normalized = "koeln";
+    else if (normalized == "munchen") normalized = "muenchen";
+    else if (normalized == "nurnberg") normalized = "nuernberg";
+    else if (normalized == "zurich") normalized = "zuerich";
+    // Noms internes SCS parfois plus courts que le nom de Location AP.
+    else if (normalized == "klagenfurt") normalized = "klagenfurt am worthersee";
+    else if (normalized == "frankfurt") normalized = "frankfurt am main";
+    else if (normalized == "newcastle") normalized = "newcastle upon tyne";
+    else if (normalized == "brussels") normalized = "brussel";
+
+    return normalized;
+}
+
+static int FindBaseGameCityIndex(const std::string& gameCityName)
+{
+    const std::string key = NormalizeCityKey(gameCityName);
+    for (size_t i = 0; i < BASE_GAME_CITY_COUNT; ++i)
+    {
+        if (NormalizeCityKey(BASE_GAME_CITIES[i]) == key)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+static const char* GetCanonicalBaseGameCity(const std::string& gameCityName)
+{
+    const int index = FindBaseGameCityIndex(gameCityName);
+    return index < 0 ? nullptr : BASE_GAME_CITIES[static_cast<size_t>(index)];
+}
+
+static std::string ReadCityName(uint32_t cityIndex)
+{
+    if (!g_gameWorldAPI)
+        return {};
+
+    char buffer[256]{};
+    if (g_gameWorldAPI->GW_GetCityNameLocalized)
+    {
+        const int localizedResult = g_gameWorldAPI->GW_GetCityNameLocalized(
+            cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
+        buffer[sizeof(buffer) - 1] = '\0';
+        if (localizedResult >= 0 && buffer[0] != '\0')
+            return std::string(buffer);
+    }
+
+    std::memset(buffer, 0, sizeof(buffer));
+    const int result = g_gameWorldAPI->GW_GetCityName(
+        cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
+    buffer[sizeof(buffer) - 1] = '\0';
+    if (result >= 0 && buffer[0] != '\0')
+        return std::string(buffer);
+
+    char fallback[48]{};
+    std::snprintf(fallback, sizeof(fallback), "city_index_%u", cityIndex);
+    return std::string(fallback);
+}
+
+static void OnTruckData(const SPF_TruckData* truckData, void* /*userData*/)
+{
+    if (!truckData)
+        return;
+
+    const double x = static_cast<double>(truckData->world_placement.position.x);
+    const double z = static_cast<double>(truckData->world_placement.position.z);
+    if (!std::isfinite(x) || !std::isfinite(z))
+        return;
+
+    g_truckX.store(x, std::memory_order_relaxed);
+    g_truckZ.store(z, std::memory_order_relaxed);
+    g_hasTruckPosition.store(true, std::memory_order_release);
+}
+
+static bool RefreshCityCache()
+{
+    if (!g_gameWorldAPI || !g_gameWorldAPI->GW_IsReady || !g_gameWorldAPI->GW_IsReady())
+        return false;
+
+    if (!g_gameWorldAPI->GW_GetCityCount || !g_gameWorldAPI->GW_GetCityName ||
+        !g_gameWorldAPI->GW_GetCityUid || !g_gameWorldAPI->GW_GetCityPosition)
+    {
+        LogMessage(SPF_LOG_ERROR, "[CITY] Game World API is missing required city getters");
+        return false;
+    }
+
+    const uint32_t count = g_gameWorldAPI->GW_GetCityCount();
+    if (count == 0)
+        return false;
+
+    std::vector<CityProximityInfo> refreshed;
+    refreshed.reserve(count);
+    uint32_t positioned = 0;
+    uint32_t mapped = 0;
+
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        CityProximityInfo city{};
+        city.index = index;
+        city.uid = g_gameWorldAPI->GW_GetCityUid(index);
+        city.rawName = ReadCityName(index);
+
+        if (const char* canonical = GetCanonicalBaseGameCity(city.rawName))
+        {
+            city.canonicalName = canonical;
+            city.supportedByWorld = true;
+            ++mapped;
+        }
+
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        city.hasPosition = city.uid != 0 && g_gameWorldAPI->GW_GetCityPosition(
+            city.uid, &x, &y, &z);
+        if (city.hasPosition && std::isfinite(x) && std::isfinite(z))
+        {
+            city.x = static_cast<double>(x);
+            city.z = static_cast<double>(z);
+            ++positioned;
+        }
+        else
+        {
+            city.hasPosition = false;
+        }
+
+        refreshed.push_back(std::move(city));
+    }
+
+    g_cities = std::move(refreshed);
+    g_cityCacheReady = !g_cities.empty();
+
+    char summary[256]{};
+    std::snprintf(summary, sizeof(summary),
+        "[CITY] Game World cache ready | cities=%u | positioned=%u | mapped-to-AP=%u | radius=%.0f m",
+        static_cast<unsigned>(g_cities.size()), positioned, mapped,
+        g_cityDiscoveryRadiusMeters.load(std::memory_order_relaxed));
+    LogMessage(SPF_LOG_INFO, summary);
+
+    for (const auto& city : g_cities)
+    {
+        if (city.hasPosition && city.supportedByWorld)
+        {
+            char line[320]{};
+            std::snprintf(line, sizeof(line),
+                "[CITY DATA] %s | center=(%.1f, %.1f) | uid=%u",
+                city.canonicalName.c_str(), city.x, city.z, city.uid);
+            LogMessage(SPF_LOG_INFO, line);
+        }
+    }
+
+    return g_cityCacheReady;
+}
+
+static bool IsCityAlreadyDiscovered(const std::string& canonicalCityName)
+{
+    std::lock_guard<std::mutex> lock(g_progressMutex);
+    return g_discoveredCities.find(canonicalCityName) != g_discoveredCities.end();
+}
+
+static void ProcessCityProximity()
+{
+    if (!g_cityCacheReady || !g_gameWorldReady.load() || !g_apSlotReady.load() ||
+        !g_hasTruckPosition.load(std::memory_order_acquire))
+        return;
+
+    const double truckX = g_truckX.load(std::memory_order_relaxed);
+    const double truckZ = g_truckZ.load(std::memory_order_relaxed);
+    const double radius = g_cityDiscoveryRadiusMeters.load(std::memory_order_relaxed);
+    if (!std::isfinite(radius) || radius <= 0.0)
+        return;
+
+    double nearestDistance = (std::numeric_limits<double>::max)();
+    const CityProximityInfo* nearestCity = nullptr;
+
+    for (auto& city : g_cities)
+    {
+        if (!city.hasPosition)
+            continue;
+
+        const double dx = truckX - city.x;
+        const double dz = truckZ - city.z;
+        const double distance = std::sqrt(dx * dx + dz * dz);
+        if (!std::isfinite(distance))
+            continue;
+
+        if (distance < nearestDistance)
+        {
+            nearestDistance = distance;
+            nearestCity = &city;
+        }
+
+        if (city.proximityTriggered || distance > radius)
+            continue;
+
+        // Un seul déclenchement local par ville. QueueCityDiscoveryLocationCheck
+        // applique en plus la déduplication persistante par session Archipelago.
+        city.proximityTriggered = true;
+
+        if (!city.supportedByWorld)
+        {
+            char line[320]{};
+            std::snprintf(line, sizeof(line),
+                "[CITY] Within %.0f m of unsupported city token '%s'; no AP location exists in this World",
+                radius, city.rawName.c_str());
+            LogMessage(SPF_LOG_WARN, line);
+            continue;
+        }
+
+        if (IsCityAlreadyDiscovered(city.canonicalName))
+        {
+            char line[320]{};
+            std::snprintf(line, sizeof(line),
+                "[CITY ALREADY CHECKED] %s | distance=%.1f m | threshold=%.0f m",
+                city.canonicalName.c_str(), distance, radius);
+            LogMessage(SPF_LOG_INFO, line);
+            continue;
+        }
+
+        char line[384]{};
+        std::snprintf(line, sizeof(line),
+            "[CITY DISCOVERED] %s | distance=%.1f m | threshold=%.0f m | detection=proximity",
+            city.canonicalName.c_str(), distance, radius);
+        LogMessage(SPF_LOG_INFO, line);
+
+        QueueCityDiscoveryLocationCheck(city.canonicalName);
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (nearestCity && (g_lastCityRangeLog.time_since_epoch().count() == 0 ||
+        std::chrono::duration<double>(now - g_lastCityRangeLog).count() >= 3.0))
+    {
+        g_lastCityRangeLog = now;
+        char line[384]{};
+        std::snprintf(line, sizeof(line),
+            "[CITY NEAREST] %s | distance=%.1f m | discovery_radius=%.0f m",
+            nearestCity->supportedByWorld ? nearestCity->canonicalName.c_str() : nearestCity->rawName.c_str(),
+            nearestDistance, radius);
+        LogMessage(SPF_LOG_INFO, line);
+    }
+}
 
 // ============================================================
 // ARCHIPELAGO PERSISTENCE
@@ -272,12 +810,22 @@ static bool SavePluginStateLocked()
 
     std::ostringstream output;
 
-    output << "version=1\n";
+    output << "version=3\n";
     output << "session_id=" << g_activeSessionId << "\n";
     output << "next_item_index=" << g_nextItemIndex << "\n";
     output << "permanent_quick_jobs=" << g_permanentQuickJobs << "\n";
     output << "temporary_quick_jobs=" << g_temporaryQuickJobsAvailable << "\n";
     output << "delivery_check_counter=" << g_deliveryCheckCounter << "\n";
+
+    // Les checks de villes déjà attribués ne doivent pas être renvoyés
+    // après un redémarrage du jeu ou du plugin.
+    for (const auto& cityName : g_discoveredCities)
+        output << "discovered_city=" << cityName << "\n";
+
+    // Les récompenses camion sont protégées par g_progressMutex,
+    // déjà verrouillé par SavePluginStateLocked().
+    for (const auto& truckId : g_pendingTruckRewards)
+        output << "pending_truck=" << truckId << "\n";
 
     {
         std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
@@ -316,6 +864,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
 
     bool hadPreviousSession = false;
     uint64_t runtimeDeliveryCounter = 0;
+    std::set<std::string> runtimeDiscoveredCities;
 
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
@@ -325,6 +874,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
 
         hadPreviousSession = !g_activeSessionId.empty();
         runtimeDeliveryCounter = g_deliveryCheckCounter;
+        runtimeDiscoveredCities = g_discoveredCities;
     }
 
     uint64_t nextItemIndex = 0;
@@ -332,7 +882,9 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     int64_t temporaryQuickJobs = 0;
     uint64_t deliveryCounter = 0;
 
+    std::deque<std::string> pendingTruckRewards;
     std::deque<PendingLocationCheck> pendingChecks;
+    std::set<std::string> discoveredCities;
 
     const auto statePath = GetPluginStatePath(sessionId);
     std::error_code existsError;
@@ -349,6 +901,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     if (!stateFileExists && !hadPreviousSession)
     {
         deliveryCounter = runtimeDeliveryCounter;
+        discoveredCities = runtimeDiscoveredCities;
 
         std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
         pendingChecks = g_pendingLocationChecks;
@@ -380,6 +933,18 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
                     temporaryQuickJobs = std::stoll(value);
                 else if (key == "delivery_check_counter")
                     deliveryCounter = std::stoull(value);
+                else if (key == "discovered_city")
+                {
+                    // Ne conserver que les villes reconnues par la liste du World.
+                    if (const char* canonical = GetCanonicalBaseGameCity(value))
+                        discoveredCities.insert(canonical);
+                }
+                else if (key == "pending_truck")
+                {
+                    // Ne charger que des identifiants explicitement autorisés.
+                    if (IsKnownTruckId(value))
+                        pendingTruckRewards.push_back(value);
+                }
                 else if (key == "pending_location")
                 {
                     const size_t separator = value.find('|');
@@ -418,22 +983,55 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     if (temporaryQuickJobs < 0)
         temporaryQuickJobs = 0;
 
+    size_t pendingCount = 0;
+
     {
-        std::lock_guard<std::mutex> lock(g_progressMutex);
+        // Même ordre de verrouillage que QueueCityDiscoveryLocationCheck:
+        // progress puis location. Cela évite de perdre un événement de ville
+        // traité par OnUpdate pendant la restauration de la session.
+        std::lock_guard<std::mutex> progressLock(g_progressMutex);
+
+        if (!stateFileExists && !hadPreviousSession)
+        {
+            // Conserver aussi les villes qui auraient été traitées après
+            // la première copie runtimeDiscoveredCities.
+            discoveredCities.insert(
+                g_discoveredCities.begin(),
+                g_discoveredCities.end()
+            );
+        }
 
         g_activeSessionId = sessionId;
         g_nextItemIndex = nextItemIndex;
         g_permanentQuickJobs = permanentQuickJobs;
         g_temporaryQuickJobsAvailable = temporaryQuickJobs;
         g_deliveryCheckCounter = deliveryCounter;
+        g_pendingTruckRewards = std::move(pendingTruckRewards);
+        g_discoveredCities = std::move(discoveredCities);
 
-    }
+        std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
 
-    const size_t pendingCount = pendingChecks.size();
+        if (!stateFileExists && !hadPreviousSession)
+        {
+            // Fusionner les checks ajoutés depuis la première copie, sans doublons.
+            for (const auto& currentCheck : g_pendingLocationChecks)
+            {
+                const auto alreadyQueued = std::find_if(
+                    pendingChecks.begin(),
+                    pendingChecks.end(),
+                    [&currentCheck](const PendingLocationCheck& check)
+                    {
+                        return check.eventId == currentCheck.eventId;
+                    }
+                );
 
-    {
-        std::lock_guard<std::mutex> lock(g_locationCheckMutex);
+                if (alreadyQueued == pendingChecks.end())
+                    pendingChecks.push_back(currentCheck);
+            }
+        }
+
         g_pendingLocationChecks = std::move(pendingChecks);
+        pendingCount = g_pendingLocationChecks.size();
     }
 
     SetQuickJobsDisplayLimit(
@@ -558,6 +1156,109 @@ static void QueueDeliveryLocationCheck()
     LogMessage(SPF_LOG_INFO, buffer);
 }
 
+
+// ============================================================
+// CITY DISCOVERY - PROXIMITY -> ARCHIPELAGO LOCATION CHECK
+// ============================================================
+
+static void QueueCityDiscoveryLocationCheck(const std::string& cityName)
+{
+    const char* canonicalCity = GetCanonicalBaseGameCity(cityName);
+
+    if (!canonicalCity)
+    {
+        char buffer[320];
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[CITY] Ignored city not present in the ETS2 base-game AP World: %s",
+            cityName.c_str()
+        );
+        LogMessage(SPF_LOG_WARN, buffer);
+        return;
+    }
+
+    const int cityIndex = FindBaseGameCityIndex(canonicalCity);
+    if (cityIndex < 0)
+        return;
+
+    // Ce nom doit correspondre exactement à cities.py / locations.py.
+    const std::string locationName =
+        std::string("City Discovered: ") + canonicalCity;
+
+    // Event ID déterministe et propre à cette ville dans le World courant.
+    // L'index suit le même ordre que BASE_GAME_CITIES dans cities.py.
+    const std::string eventId =
+        "ets2-city-" + std::to_string(cityIndex);
+
+    const std::string jsonLine =
+        "{\"type\":\"location_check\","
+        "\"event_id\":\"" + eventId + "\","
+        "\"location_name\":\"" + locationName + "\"}\n";
+
+    bool alreadyDiscovered = false;
+    bool saved = true;
+
+    {
+        // Ordre de verrouillage identique à SavePluginStateLocked:
+        // g_progressMutex puis g_locationCheckMutex.
+        std::lock_guard<std::mutex> progressLock(g_progressMutex);
+
+        const auto inserted = g_discoveredCities.insert(canonicalCity);
+        if (!inserted.second)
+        {
+            alreadyDiscovered = true;
+        }
+        else
+        {
+            {
+                std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
+                g_pendingLocationChecks.push_back({
+                    eventId,
+                    locationName,
+                    jsonLine,
+                    std::chrono::steady_clock::now()
+                    });
+            }
+
+            // Persiste le marqueur de déduplication et le check en attente
+            // dans la même sauvegarde de session.
+            saved = SavePluginStateLocked();
+        }
+    }
+
+    if (alreadyDiscovered)
+    {
+        char buffer[256];
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[CITY] Duplicate visit ignored | City=%s",
+            canonicalCity
+        );
+        LogMessage(SPF_LOG_INFO, buffer);
+        return;
+    }
+
+    char buffer[384];
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "[AP CITY] Discovery check queued | City=%s | Location=%s | EventID=%s",
+        canonicalCity,
+        locationName.c_str(),
+        eventId.c_str()
+    );
+    LogMessage(SPF_LOG_INFO, buffer);
+
+    if (!saved)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP CITY] Could not persist city discovery check"
+        );
+    }
+}
 
 // ------------------------------------------------------------
 // WAIT
@@ -787,6 +1488,33 @@ static bool GetJsonUInt64Field(
     return true;
 }
 
+static void ApplyCityDiscoveryRadiusFromMessage(const std::string& message)
+{
+    uint64_t rawRadius = 0;
+    if (!GetJsonUInt64Field(message, "city_discovery_radius", rawRadius))
+        return;
+
+    const double radius = static_cast<double>(rawRadius);
+    if (radius < MIN_CITY_DISCOVERY_RADIUS_METERS ||
+        radius > MAX_CITY_DISCOVERY_RADIUS_METERS)
+    {
+        LogMessage(SPF_LOG_WARN,
+            "[CITY CONFIG] Ignored city_discovery_radius outside allowed range (100-5000 m)");
+        return;
+    }
+
+    const double previous = g_cityDiscoveryRadiusMeters.exchange(radius);
+    const bool firstConfiguration = !g_cityDiscoveryRadiusReceived.exchange(true);
+    if (firstConfiguration || previous != radius)
+    {
+        char buffer[192]{};
+        std::snprintf(buffer, sizeof(buffer),
+            "[CITY CONFIG] Discovery radius received from slot: %.0f m%s",
+            radius, previous != radius ? " (updated)" : "");
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
+}
+
 static bool GetJsonBoolField(
     const std::string& json,
     const char* field,
@@ -958,6 +1686,7 @@ static bool HandleReceivedItem(
     int64_t newLimit = 0;
     int64_t permanentCount = 0;
     int64_t temporaryCount = 0;
+    size_t pendingTruckCount = 0;
 
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
@@ -988,6 +1717,7 @@ static bool HandleReceivedItem(
             const int64_t previousPermanent = g_permanentQuickJobs;
             const int64_t previousTemporary = g_temporaryQuickJobsAvailable;
             const uint64_t previousIndex = g_nextItemIndex;
+            const size_t previousTruckQueueSize = g_pendingTruckRewards.size();
 
             if (itemKind == "temporary_quick_job")
             {
@@ -1002,6 +1732,13 @@ static bool HandleReceivedItem(
                     ++g_permanentQuickJobs;
                 else
                     unsupported = true;
+            }
+            else if (const char* truckId = GetTruckIdForItemKind(itemKind))
+            {
+                // L'item est acquis dès que la récompense est durablement
+                // placée dans la file. La commande jeu sera exécutée plus tard,
+                // lorsque le monde est chargé et qu'aucune mission n'est active.
+                g_pendingTruckRewards.emplace_back(truckId);
             }
             else
             {
@@ -1018,6 +1755,7 @@ static bool HandleReceivedItem(
                 g_permanentQuickJobs = previousPermanent;
                 g_temporaryQuickJobsAvailable = previousTemporary;
                 g_nextItemIndex = previousIndex;
+                g_pendingTruckRewards.resize(previousTruckQueueSize);
 
                 LogMessage(
                     SPF_LOG_ERROR,
@@ -1035,6 +1773,7 @@ static bool HandleReceivedItem(
 
         permanentCount = g_permanentQuickJobs;
         temporaryCount = g_temporaryQuickJobsAvailable;
+        pendingTruckCount = g_pendingTruckRewards.size();
     }
 
     if (outOfOrder)
@@ -1086,13 +1825,14 @@ static bool HandleReceivedItem(
     std::snprintf(
         logBuffer,
         sizeof(logBuffer),
-        "[AP ITEM] %s | Index=%llu | Kind=%s | Permanent=%lld | TemporaryAvailable=%lld | DisplayLimit=%lld",
+        "[AP ITEM] %s | Index=%llu | Kind=%s | Permanent=%lld | TemporaryAvailable=%lld | PendingTrucks=%llu | DisplayLimit=%lld",
         duplicate ? "Duplicate already applied; ACK resent" :
-        (unsupported ? "Item ignored and acknowledged" : "Item applied and acknowledged"),
+        (unsupported ? "Item ignored and acknowledged" : "Item applied/queued and acknowledged"),
         static_cast<unsigned long long>(itemIndex),
         itemKind.empty() ? "unknown" : itemKind.c_str(),
         static_cast<long long>(permanentCount),
         static_cast<long long>(temporaryCount),
+        static_cast<unsigned long long>(pendingTruckCount),
         static_cast<long long>(newLimit)
     );
 
@@ -1353,6 +2093,7 @@ static void ArchipelagoBridgeWorker()
 
                     handshakeCompleted = true;
                     g_bridgeConnected.store(true);
+                    ApplyCityDiscoveryRadiusFromMessage(line);
 
                     const std::string sessionId =
                         GetJsonStringField(line, "session_id");
@@ -1361,14 +2102,20 @@ static void ArchipelagoBridgeWorker()
                     {
                         if (!LoadPluginStateForSession(sessionId))
                         {
+                            g_apSlotReady.store(false);
                             QueueBridgeLog(
                                 SPF_LOG_ERROR,
                                 "[AP STATE] Could not restore Archipelago session state"
                             );
                         }
+                        else
+                        {
+                            g_apSlotReady.store(true);
+                        }
                     }
                     else
                     {
+                        g_apSlotReady.store(false);
                         QueueBridgeLog(
                             SPF_LOG_WARN,
                             "[AP TCP] Local bridge connected; no Archipelago slot is attached yet"
@@ -1392,6 +2139,24 @@ static void ArchipelagoBridgeWorker()
 
                     protocolRejected = true;
                     break;
+                }
+
+                if (messageType == "settings")
+                {
+                    ApplyCityDiscoveryRadiusFromMessage(line);
+                    const std::string settingsSessionId = GetJsonStringField(line, "session_id");
+                    if (!settingsSessionId.empty())
+                    {
+                        if (LoadPluginStateForSession(settingsSessionId))
+                            g_apSlotReady.store(true);
+                        else
+                            g_apSlotReady.store(false);
+                    }
+                    else
+                    {
+                        g_apSlotReady.store(false);
+                    }
+                    continue;
                 }
 
                 if (messageType == "location_ack")
@@ -2012,6 +2777,204 @@ static void OnGameplayEvent(
 }
 
 // ============================================================
+// ARCHIPELAGO - PENDING TRUCK REWARDS
+// ============================================================
+
+// Appelée depuis OnUpdate(), donc depuis la boucle principale SPF/jeu.
+// Le thread TCP ne touche jamais directement à l'API GameConsole.
+static void ProcessPendingTruckRewards()
+{
+    static auto nextAttempt = (std::chrono::steady_clock::time_point::min)();
+    static bool cheatEnableRequested = false;
+    static bool apiWarningLogged = false;
+
+    const auto now = std::chrono::steady_clock::now();
+
+    if (!g_gameWorldReady.load())
+        return;
+
+    if (now < nextAttempt)
+        return;
+
+    std::string truckId;
+
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+
+        // Un snapshot initial doit exister. Une mission active bloque la commande.
+        if (!g_jobStateInitialized || g_previousOnJob || g_pendingTruckRewards.empty())
+            return;
+
+        truckId = g_pendingTruckRewards.front();
+    }
+
+    const SPF_GameConsole_API* console =
+        g_coreAPI ? g_coreAPI->console : nullptr;
+
+    if (!console ||
+        !console->GCon_IsCheatsEnabled ||
+        !console->GCon_EnableCheats ||
+        !console->GCon_ExecuteCommandEx)
+    {
+        if (!apiWarningLogged)
+        {
+            LogMessage(
+                SPF_LOG_ERROR,
+                "[AP TRUCK] GameConsole API or required functions unavailable; reward remains queued"
+            );
+            apiWarningLogged = true;
+        }
+
+        nextAttempt = now + std::chrono::seconds(5);
+        return;
+    }
+
+    apiWarningLogged = false;
+
+    // La commande "cheat truck" nécessite g_developer > 0.
+    // On demande l'activation une seule fois, puis on attend que le jeu
+    // ait traité la commande avant d'envoyer la récompense camion.
+    if (!console->GCon_IsCheatsEnabled())
+    {
+        if (!cheatEnableRequested)
+        {
+            console->GCon_EnableCheats();
+            cheatEnableRequested = true;
+
+            LogMessage(
+                SPF_LOG_INFO,
+                "[AP TRUCK] Developer cheats requested; waiting before dispatching truck reward"
+            );
+        }
+
+        nextAttempt = now + std::chrono::seconds(1);
+        return;
+    }
+
+    cheatEnableRequested = false;
+
+    const std::string command = "cheat truck " + truckId;
+    char errorBuffer[512]{};
+
+    const int accepted = console->GCon_ExecuteCommandEx(
+        command.c_str(),
+        errorBuffer,
+        static_cast<int>(sizeof(errorBuffer))
+    );
+
+    if (!accepted)
+    {
+        char logBuffer[768];
+        std::snprintf(
+            logBuffer,
+            sizeof(logBuffer),
+            "[AP TRUCK] Command rejected; reward kept in queue | Command=%s | Reason=%s",
+            command.c_str(),
+            errorBuffer[0] ? errorBuffer : "No rejection reason supplied"
+        );
+
+        LogMessage(SPF_LOG_WARN, logBuffer);
+        nextAttempt = now + std::chrono::seconds(5);
+        return;
+    }
+
+    // La commande a été acceptée/distribuée par l'API SPF.
+    // Retirer la récompense seulement après ce retour positif.
+    size_t remaining = 0;
+    bool removed = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+
+        if (!g_pendingTruckRewards.empty() &&
+            g_pendingTruckRewards.front() == truckId)
+        {
+            g_pendingTruckRewards.pop_front();
+            removed = true;
+            remaining = g_pendingTruckRewards.size();
+
+            if (!SavePluginStateLocked())
+            {
+                LogMessage(
+                    SPF_LOG_ERROR,
+                    "[AP TRUCK] Command accepted but queue state could not be saved; a repeated reward is possible after restart"
+                );
+            }
+        }
+    }
+
+    if (removed)
+    {
+        char logBuffer[384];
+        std::snprintf(
+            logBuffer,
+            sizeof(logBuffer),
+            "[AP TRUCK] Truck command accepted | Truck=%s | PendingRemaining=%llu",
+            truckId.c_str(),
+            static_cast<unsigned long long>(remaining)
+        );
+        LogMessage(SPF_LOG_INFO, logBuffer);
+    }
+
+    // Éviter d'envoyer plusieurs récompenses dans la même frame.
+    nextAttempt = now + std::chrono::milliseconds(750);
+}
+
+// Le framework appelle ces callbacks lorsque le monde de jeu est chargé
+// ou déchargé. Ils évitent de tenter cheat truck depuis les menus.
+static void OnGameWorldReady()
+{
+    g_gameWorldReady.store(true);
+    g_hasTruckPosition.store(false, std::memory_order_release);
+    g_cityCacheReady = false;
+    g_cities.clear();
+    g_lastCityCacheAttempt = std::chrono::steady_clock::time_point{};
+
+    if (RefreshCityCache())
+    {
+        LogMessage(SPF_LOG_INFO, "[CITY] City cache initialized for proximity discovery");
+    }
+    else
+    {
+        LogMessage(SPF_LOG_INFO, "[CITY] Waiting for Game World city data; cache will retry from OnUpdate");
+    }
+
+    LogMessage(SPF_LOG_INFO, "[AP TRUCK] Game world ready; pending truck rewards may be processed when idle");
+}
+
+static void OnWorldUnloaded()
+{
+    g_gameWorldReady.store(false);
+    // Ne pas réinitialiser g_apSlotReady : le slot Archipelago reste connecté
+    // lorsqu'on quitte/recharge une sauvegarde ETS2.
+    g_cityCacheReady = false;
+    g_cities.clear();
+    g_hasTruckPosition.store(false, std::memory_order_release);
+    LogMessage(SPF_LOG_INFO, "[CITY] Game world unloaded; city proximity checks paused");
+    LogMessage(SPF_LOG_INFO, "[AP TRUCK] Game world unloaded; truck command processing paused");
+}
+
+// OnUpdate s'exécute sur le thread du jeu : les calculs de distance et la
+// création des LocationChecks y sont effectués, jamais dans le callback telemetry.
+static void OnUpdate()
+{
+    if (g_gameWorldReady.load() && !g_cityCacheReady)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (g_lastCityCacheAttempt.time_since_epoch().count() == 0 ||
+            std::chrono::duration<double>(now - g_lastCityCacheAttempt).count() >= 2.0)
+        {
+            g_lastCityCacheAttempt = now;
+            if (RefreshCityCache())
+                LogMessage(SPF_LOG_INFO, "[CITY] City cache initialized for proximity discovery");
+        }
+    }
+
+    ProcessCityProximity();
+    ProcessPendingTruckRewards();
+}
+
+// ============================================================
 // PLUGIN MANIFEST
 // ============================================================
 
@@ -2028,7 +2991,7 @@ static void BuildManifest(
 
     api->Info_SetDescriptionLiteral(
         handle,
-        "ETS2 Archipelago telemetry and Quick Jobs integration."
+        "ETS2 Archipelago integration with configurable city proximity checks and Quick Jobs."
     );
 
     api->Defaults_SetLogging(handle, "info", true);
@@ -2075,7 +3038,34 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
     g_coreAPI = coreAPI;
 
+    // ========================================================
+    // GAME WORLD API - CITY POSITIONS
+    // ========================================================
 
+    g_gameWorldAPI = coreAPI->gameworld;
+    if (!g_gameWorldAPI)
+    {
+        LogMessage(SPF_LOG_ERROR, "[CITY] SPF Game World API unavailable; city discovery disabled");
+    }
+    else
+    {
+        LogMessage(SPF_LOG_INFO, "[CITY] SPF Game World API acquired");
+    }
+
+    if (!coreAPI->console)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP TRUCK] GameConsole API unavailable; incoming truck rewards will remain queued"
+        );
+    }
+    else
+    {
+        LogMessage(
+            SPF_LOG_INFO,
+            "[AP TRUCK] GameConsole API available"
+        );
+    }
 
     LogMessage(
         SPF_LOG_INFO,
@@ -2121,13 +3111,25 @@ static void OnActivated(const SPF_Core_API* coreAPI)
             nullptr
         );
 
+    g_truckDataCallback =
+        coreAPI->telemetry->Tel_RegisterForTruckData(
+            g_telemetryHandle,
+            OnTruckData,
+            nullptr
+        );
+
     if (!g_jobDataCallback)
         LogMessage(SPF_LOG_ERROR, "Job data telemetry callback registration failed.");
 
     if (!g_gameplayCallback)
         LogMessage(SPF_LOG_ERROR, "Gameplay telemetry callback registration failed.");
 
-    if (g_jobDataCallback && g_gameplayCallback)
+    if (!g_truckDataCallback)
+        LogMessage(SPF_LOG_ERROR, "[CITY] Truck position telemetry callback registration failed.");
+    else
+        LogMessage(SPF_LOG_INFO, "[CITY] Truck position telemetry callback registered.");
+
+    if (g_jobDataCallback && g_gameplayCallback && g_truckDataCallback)
     {
         LogMessage(
             SPF_LOG_INFO,
@@ -2142,6 +3144,12 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
 static void OnUnload()
 {
+    g_gameWorldReady.store(false);
+    g_apSlotReady.store(false);
+    g_cityCacheReady = false;
+    g_cities.clear();
+    g_hasTruckPosition.store(false, std::memory_order_release);
+
     // Arrêter et attendre le thread réseau avant de sauvegarder l'état final.
     StopArchipelagoBridge();
 
@@ -2160,8 +3168,9 @@ static void OnUnload()
 
     g_jobDataCallback = nullptr;
     g_gameplayCallback = nullptr;
+    g_truckDataCallback = nullptr;
     g_telemetryHandle = nullptr;
-
+    g_gameWorldAPI = nullptr;
 
     g_quickJobsRowHook = nullptr;
     o_QuickJobsRowUpdate = nullptr;
@@ -2196,13 +3205,13 @@ extern "C"
         exports->OnActivated = OnActivated;
         exports->OnUnload = OnUnload;
 
-        exports->OnUpdate = nullptr;
+        exports->OnUpdate = OnUpdate;
 
         exports->OnRegisterUI = nullptr;
         exports->OnSettingChanged = nullptr;
-        exports->OnGameWorldReady = nullptr;
+        exports->OnGameWorldReady = OnGameWorldReady;
         exports->OnLanguageChanged = nullptr;
-        exports->OnWorldUnloaded = nullptr;
+        exports->OnWorldUnloaded = OnWorldUnloaded;
 
         return true;
     }

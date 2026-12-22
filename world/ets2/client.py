@@ -1,4 +1,4 @@
-"""Archipelago world for Euro Truck Simulator 2.
+"""Archipelago client for Euro Truck Simulator 2.
 
 This module is intended to live inside an Archipelago source checkout, under
 worlds/ets2/. It uses Archipelago's CommonClient implementation for the
@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 # CommonClient imports are intentionally from the Archipelago checkout. This
-# world is not a standalone replacement for CommonClient's protocol stack.
+# client is not a standalone replacement for CommonClient's protocol stack.
 from CommonClient import (
     ClientCommandProcessor,
     CommonContext,
@@ -59,7 +59,7 @@ class DurableStateStore:
                 if isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict):
                     self.data = loaded
         except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Could not load ETS2 world state (%s); starting with an empty state", exc)
+            logger.warning("Could not load ETS2 client state (%s); starting with an empty state", exc)
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -112,6 +112,7 @@ class ETS2Context(CommonContext):
         self.session_id: str | None = None
         self.session_key: str | None = None
         self.session_state: dict[str, Any] | None = None
+        self.city_discovery_radius = 1000
         self._item_queue: asyncio.Queue[tuple[str, int, NetworkItem]] = asyncio.Queue()
         self._item_buffer: dict[tuple[str, int], NetworkItem] = {}
         self._item_worker_task: asyncio.Task[None] | None = None
@@ -137,13 +138,28 @@ class ETS2Context(CommonContext):
     def on_package(self, cmd: str, args: dict) -> None:
         """Called by CommonClient after its built-in packet processing."""
         if cmd == "Connected":
+            slot_data = args.get("slot_data", {})
+            if isinstance(slot_data, dict):
+                raw_radius = slot_data.get("city_discovery_radius", 1000)
+                try:
+                    radius = int(raw_radius)
+                except (TypeError, ValueError):
+                    radius = 1000
+                self.city_discovery_radius = min(5000, max(100, radius))
+            else:
+                self.city_discovery_radius = 1000
+            logger.info("ETS2 city discovery radius from slot YAML: %s m", self.city_discovery_radius)
+            # Le plugin SPF a pu effectuer son handshake avant la connexion au slot.
+            # Lui transmettre donc les options dès réception du paquet Connected.
+            self._schedule(self.bridge.send_settings(), "send ETS2 slot settings")
+
             plain_identity, self.session_id = self._make_session_identity()
             self.session_key = plain_identity
             self.session_state = self.state_store.get_session(plain_identity)
             self.finished_game = bool(self.session_state.get("goal_complete", False))
 
             # Restore locally detected checks before flushing them. This is what
-            # lets a check survive an Archipelago disconnect or world restart.
+            # lets a check survive an Archipelago disconnect or client restart.
             self.locations_checked.update(
                 int(value) for value in self.session_state.get("pending_location_ids", [])
             )
@@ -323,7 +339,7 @@ class ETS2Context(CommonContext):
 
     async def queue_location_check(self, message: dict) -> tuple[bool, int]:
         if not self.session_key or self.session_state is None:
-            raise ValueError("The world has not connected to an Archipelago slot yet")
+            raise ValueError("The client has not connected to an Archipelago slot yet")
 
         if "location_id" in message:
             location_id = self._validate_location_id(message["location_id"])
@@ -373,7 +389,7 @@ class ETS2Context(CommonContext):
 
     async def mark_goal_complete(self) -> None:
         if not self.session_state:
-            raise ValueError("The world has not connected to an Archipelago slot yet")
+            raise ValueError("The client has not connected to an Archipelago slot yet")
 
         self.session_state["goal_complete"] = True
         self.state_store.save()
@@ -389,7 +405,7 @@ class ETS2Context(CommonContext):
 
 
 async def _main(argv: list[str] | None = None) -> None:
-    parser = get_base_parser(description=f"{GAME_NAME} Archipelago world")
+    parser = get_base_parser(description=f"{GAME_NAME} Archipelago client")
     parser.add_argument("--name", default=None, help="Archipelago slot/player name")
     parser.add_argument("url", nargs="?", help="Optional archipelago:// connection URI")
     args = parser.parse_args(argv)
@@ -401,13 +417,13 @@ async def _main(argv: list[str] | None = None) -> None:
     await context.bridge.start()
     context._item_worker_task = asyncio.create_task(context._item_worker(), name="ETS2 received item worker")
 
-    logger.info("ETS2 Archipelago world started")
+    logger.info("ETS2 Archipelago client started")
     logger.info("Waiting for SPF plugin on %s:%s", context.bridge.host, context.bridge.port)
 
     if context.server_address:
         context.server_task = asyncio.create_task(server_loop(context), name="Archipelago server loop")
     else:
-        logger.info("No server address supplied. Use /connect host:port in the world window.")
+        logger.info("No server address supplied. Use /connect host:port in the client window.")
 
     try:
         if gui_enabled:

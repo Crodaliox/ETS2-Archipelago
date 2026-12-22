@@ -1,4 +1,4 @@
-"""Item definitions for the minimal ETS2 Archipelago World."""
+"""Item definitions for the ETS2 Archipelago World."""
 
 from __future__ import annotations
 
@@ -7,19 +7,59 @@ from typing import TYPE_CHECKING
 from BaseClasses import Item, ItemClassification
 
 from .config import GAME_NAME
+from .locations import LOCATION_NAME_TO_ID
 
 if TYPE_CHECKING:
     from .world import ETS2World
 
 
-# Keep these names synchronized with config.ITEM_KIND_BY_NAME in the client.
-# IDs are deliberately stable and below JavaScript's maximum safe integer.
+# Do not change already-published IDs. The two Quick Job IDs are retained from
+# the original smoke-test World. New item IDs are allocated after them.
 ITEM_ID_BASE = 0x455453320000  # "ETS2" marker in hexadecimal
 
+# Human-readable Archipelago item name -> bridge item_kind expected by main.cpp.
+TRUCK_ITEM_KIND_BY_NAME: dict[str, str] = {
+    "Truck: DAF": "truck_daf",
+    "Truck: DAF 2021": "truck_daf_2021",
+    "Truck: DAF XD": "truck_daf_xd",
+    "Truck: DAF XF Electric": "truck_daf_xf_electric",
+    "Truck: DAF XF Euro 6": "truck_daf_xf_euro6",
+    "Truck: Iveco": "truck_iveco",
+    "Truck: Iveco Hi-Way": "truck_iveco_h",
+    "Truck: Iveco S-Way": "truck_iveco_sway",
+    "Truck: MAN": "truck_man",
+    "Truck: MAN TGX 2020": "truck_man_tgx_2020",
+    "Truck: MAN TGX Euro 6": "truck_man_tgx_euro6",
+    "Truck: Mercedes-Benz": "truck_mercedes",
+    "Truck: Mercedes-Benz Actros 2014": "truck_mercedes_actros_2014",
+    "Truck: Renault E-Tech T": "truck_renault_etech_t",
+    "Truck: Renault Magnum": "truck_renault_m",
+    "Truck: Renault Premium": "truck_renault_p",
+    "Truck: Renault T": "truck_renault_t",
+    "Truck: Scania R": "truck_scania_r",
+    "Truck: Scania R 2016": "truck_scania_r_2016",
+    "Truck: Scania S 2016": "truck_scania_s_2016",
+    "Truck: Scania S 2024": "truck_scania_s_2024e",
+    "Truck: Scania Streamline": "truck_scania_streamline",
+    "Truck: Volvo FH16": "truck_volvo_fh16",
+    "Truck: Volvo FH16 2012": "truck_volvo_fh16_2012",
+    "Truck: Volvo FH 2021": "truck_volvo_fh_2021",
+    "Truck: Volvo FH 2024": "truck_volvo_fh_2024",
+}
+
+# Keep these two names and IDs stable for compatibility with the current C++ client.
 ITEM_NAME_TO_ID: dict[str, int] = {
     "Temporary Quick Job": ITEM_ID_BASE + 1,
     "Permanent Quick Job": ITEM_ID_BASE + 2,
 }
+
+for offset, item_name in enumerate(TRUCK_ITEM_KIND_BY_NAME, start=3):
+    ITEM_NAME_TO_ID[item_name] = ITEM_ID_BASE + offset
+
+# A neutral filler item is needed because the number of city Locations is
+# larger than the fixed progression-item pool. The C++ bridge will acknowledge
+# and deliberately ignore its `no_effect` kind.
+ITEM_NAME_TO_ID["Nothing"] = ITEM_ID_BASE + 100
 
 
 class ETS2Item(Item):
@@ -29,6 +69,8 @@ class ETS2Item(Item):
 ITEM_CLASSIFICATIONS: dict[str, ItemClassification] = {
     "Temporary Quick Job": ItemClassification.progression,
     "Permanent Quick Job": ItemClassification.progression,
+    **{name: ItemClassification.progression for name in TRUCK_ITEM_KIND_BY_NAME},
+    "Nothing": ItemClassification.filler,
 }
 
 
@@ -44,9 +86,38 @@ def create_item(world: ETS2World, name: str) -> ETS2Item:
 
 
 def create_items(world: ETS2World) -> None:
-    """Add exactly one copy of each prototype item to the multiworld pool."""
-    item_pool = [
-        world.create_item("Temporary Quick Job"),
-        world.create_item("Permanent Quick Job"),
+    """Create fixed rewards and top up the pool to match this world's locations.
+
+    If the YAML option is enabled, missing slots become Temporary Quick Jobs.
+    Otherwise they become neutral Nothing filler items, so generation still
+    succeeds without granting additional Quick Job slots.
+    """
+    fixed_item_names = [
+        "Temporary Quick Job",
+        "Permanent Quick Job",
+        *TRUCK_ITEM_KIND_BY_NAME.keys(),
     ]
-    world.multiworld.itempool.extend(item_pool)
+    world.multiworld.itempool.extend(
+        world.create_item(name) for name in fixed_item_names
+    )
+
+    # This World currently creates one Location per entry in
+    # LOCATION_NAME_TO_ID. Top up only this player's item pool; itempool
+    # may also contain items belonging to other players in a multiworld.
+    missing_item_count = len(LOCATION_NAME_TO_ID) - len(fixed_item_names)
+
+    if missing_item_count < 0:
+        raise ValueError(
+            f"ETS2 has {len(fixed_item_names)} fixed items but only "
+            f"{len(LOCATION_NAME_TO_ID)} locations. Adjust the item pool."
+        )
+
+    use_temporary_jobs = bool(
+        world.options.fill_empty_locations_with_temporary_jobs
+    )
+    filler_name = "Temporary Quick Job" if use_temporary_jobs else "Nothing"
+
+    world.multiworld.itempool.extend(
+        world.create_item(filler_name)
+        for _ in range(missing_item_count)
+    )
