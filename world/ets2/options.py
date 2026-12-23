@@ -28,6 +28,7 @@ class CityDiscoveryRadius(Range):
     range_end = 5000
     default = 1000
 
+
 class DeliveryLocationCount(Range):
     """Number of delivery Locations available in the Archipelago World."""
 
@@ -37,9 +38,19 @@ class DeliveryLocationCount(Range):
     default = 2
 
 
+class LevelLocationCount(Range):
+    """Number of player-level progression Locations available in the World."""
+
+    display_name = "Number of Level Locations"
+    range_start = 0
+    range_end = 150
+    default = 36
+
+
 @dataclass
 class ETS2Options(PerGameCommonOptions):
     fill_empty_locations_with_temporary_jobs: FillEmptyLocationsWithTemporaryJobs
     permanent_quick_job_count: PermanentQuickJobCount
     city_discovery_radius: CityDiscoveryRadius
     delivery_location_count: DeliveryLocationCount
+    level_location_count: LevelLocationCount

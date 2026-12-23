@@ -38,22 +38,18 @@ class LocalBridge:
             port=self.port,
             limit=MAX_MESSAGE_BYTES,
         )
-
         logger.info("============================================================")
         logger.info("[ETS2 BRIDGE] LOCAL BRIDGE STARTED")
-
         sockets = self.server.sockets or []
         bound = ", ".join(str(sock.getsockname()) for sock in sockets)
-
         logger.info("[ETS2 BRIDGE] Listening on: %s", bound)
         logger.info("[ETS2 BRIDGE] Waiting for the Euro Truck Simulator 2 SPF plugin.")
         logger.info("")
         logger.info("[ETS2 BRIDGE] TO CONNECT ETS2:")
         logger.info("1. Keep this Archipelago client running.")
         logger.info("2. Launch Euro Truck Simulator 2 with SPF Framework.")
-        logger.info("3. Once ETS2 is running, press the Delete key to open the console.")
-        logger.info("4. Make sure the ETS2Archipelago plugin is enabled in the Plugins tab.")
-        logger.info("5. If enabled, the plugin will automatically connect to %s:%s.", self.host, self.port)
+        logger.info("3. Make sure the ETS2Archipelago plugin is enabled in the Plugins tab.")
+        logger.info("4. The plugin will automatically connect to %s:%s.", self.host, self.port)
         logger.info("To verify the connection, enter /bridge in the Archipelago client console.")
         logger.info("============================================================")
 
@@ -130,13 +126,11 @@ class LocalBridge:
             logger.exception("Error while handling SPF bridge connection")
         finally:
             was_current_connection = self.writer is writer
-
             if was_current_connection:
                 self.writer = None
                 self.connected.clear()
 
             writer.close()
-
             try:
                 await writer.wait_closed()
             except (ConnectionError, OSError):
@@ -151,25 +145,16 @@ class LocalBridge:
 
         if kind == "hello":
             version = message.get("protocol")
-
             if version != BRIDGE_PROTOCOL_VERSION:
-                logger.error(
-                    "[ETS2 BRIDGE] ERROR: Incompatible protocol version "
-                    "| Plugin=%r | Client=%r",
-                    version,
-                    BRIDGE_PROTOCOL_VERSION,
-                )
-
+                logger.error("SPF bridge protocol mismatch: plugin=%r client=%r", version, BRIDGE_PROTOCOL_VERSION)
                 await self._send({
                     "type": "bridge_error",
                     "reason": "protocol_version_mismatch",
                     "expected": BRIDGE_PROTOCOL_VERSION,
                 }, writer)
-
                 writer.close()
                 return
 
-            # Send the welcome message before marking the bridge as connected.
             await self._send({
                 "type": "welcome",
                 "protocol": BRIDGE_PROTOCOL_VERSION,
@@ -177,24 +162,20 @@ class LocalBridge:
                 "archipelago_connected": self.context.is_archipelago_connected,
                 "session_id": self.context.session_id,
                 "city_discovery_radius": int(self.context.city_discovery_radius),
+                "delivery_location_count": int(self.context.delivery_location_count),
+                "level_location_count": int(self.context.level_location_count),
                 "player_name": self.context.player_name,
             }, writer)
-
             self.connected.set()
-
             logger.info("============================================================")
             logger.info("[ETS2 BRIDGE] BRIDGE CONNECTED SUCCESSFULLY")
             logger.info("[ETS2 BRIDGE] SPF plugin connected at %s:%s.", self.host, self.port)
-
             if self.context.is_archipelago_connected:
                 logger.info("[ETS2 BRIDGE] Archipelago server: CONNECTED")
                 logger.info("[ETS2 BRIDGE] ETS2 and Archipelago can now communicate.")
             else:
-                logger.warning(
-                    "[ETS2 BRIDGE] The ETS2 plugin is connected, but no Archipelago slot is connected."
-                )
+                logger.warning("[ETS2 BRIDGE] The ETS2 plugin is connected, but no Archipelago slot is connected.")
                 logger.info("Use /connect host:port to connect to the Archipelago server.")
-
             logger.info("============================================================")
             return
 
@@ -248,15 +229,14 @@ class LocalBridge:
 
     async def send_settings(self) -> None:
         """Push current slot settings to an already-connected SPF plugin."""
-
         if not self.connected.is_set() or self.writer is None:
             return
-
         await self._send({
             "type": "settings",
             "session_id": self.context.session_id,
             "city_discovery_radius": int(self.context.city_discovery_radius),
             "delivery_location_count": int(self.context.delivery_location_count),
+            "level_location_count": int(self.context.level_location_count),
             "player_name": self.context.player_name,
         })
 

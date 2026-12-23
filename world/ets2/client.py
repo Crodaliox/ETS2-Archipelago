@@ -83,21 +83,11 @@ class DurableStateStore:
 class ETS2CommandProcessor(ClientCommandProcessor):
     def _cmd_bridge(self) -> bool:
         """Show the Archipelago server and local SPF bridge status."""
-
         ctx: ETS2Context = self.ctx
         bridge = ctx.bridge
 
-        ap_state = (
-            "CONNECTED"
-            if ctx.is_archipelago_connected
-            else "NOT CONNECTED"
-        )
-
-        bridge_state = (
-            "CONNECTED"
-            if bridge.connected.is_set()
-            else "WAITING FOR SPF PLUGIN"
-        )
+        ap_state = "CONNECTED" if ctx.is_archipelago_connected else "NOT CONNECTED"
+        bridge_state = "CONNECTED" if bridge.connected.is_set() else "WAITING FOR SPF PLUGIN"
 
         self.output("========== ETS2 ARCHIPELAGO ==========")
         self.output(f"Archipelago server: {ap_state}")
@@ -112,7 +102,6 @@ class ETS2CommandProcessor(ClientCommandProcessor):
             self.output("3. The plugin will connect automatically to the local bridge.")
 
         self.output("======================================")
-
         return True
 
     def _cmd_ets2state(self) -> bool:
@@ -141,6 +130,7 @@ class ETS2Context(CommonContext):
         self.session_state: dict[str, Any] | None = None
         self.city_discovery_radius = 1000
         self.delivery_location_count = 2
+        self.level_location_count = 36
         self._item_queue: asyncio.Queue[tuple[str, int, NetworkItem]] = asyncio.Queue()
         self._item_buffer: dict[tuple[str, int], NetworkItem] = {}
         self._item_worker_task: asyncio.Task[None] | None = None
@@ -186,44 +176,37 @@ class ETS2Context(CommonContext):
         """Called by CommonClient after its built-in packet processing."""
         if cmd == "Connected":
             slot_data = args.get("slot_data", {})
-
             if isinstance(slot_data, dict):
-                # City discovery radius.
                 raw_radius = slot_data.get("city_discovery_radius", 1000)
-
                 try:
                     radius = int(raw_radius)
                 except (TypeError, ValueError):
                     radius = 1000
-
                 self.city_discovery_radius = min(5000, max(100, radius))
 
-                # Number of delivery Locations.
                 raw_delivery_count = slot_data.get("delivery_location_count", 2)
-
                 try:
                     delivery_count = int(raw_delivery_count)
                 except (TypeError, ValueError):
                     delivery_count = 2
-
                 self.delivery_location_count = min(1000, max(0, delivery_count))
 
+                raw_level_count = slot_data.get("level_location_count", 36)
+                try:
+                    level_count = int(raw_level_count)
+                except (TypeError, ValueError):
+                    level_count = 36
+                self.level_location_count = min(150, max(0, level_count))
             else:
                 self.city_discovery_radius = 1000
                 self.delivery_location_count = 2
+                self.level_location_count = 36
 
-            logger.info(
-                "ETS2 city discovery radius from slot YAML: %s m",
-                self.city_discovery_radius
-            )
-
-            logger.info(
-                "ETS2 delivery Location count from slot YAML: %s",
-                self.delivery_location_count
-            )
-
-            # The SPF plugin may have completed its handshake before the Archipelago slot connection.
-            # Send the slot settings as soon as the Connected packet is received.
+            logger.info("ETS2 city discovery radius from slot YAML: %s m", self.city_discovery_radius)
+            logger.info("ETS2 delivery Location count from slot YAML: %s", self.delivery_location_count)
+            logger.info("ETS2 level Location count from slot YAML: %s", self.level_location_count)
+            # Le plugin SPF a pu effectuer son handshake avant la connexion au slot.
+            # Lui transmettre donc les options dès réception du paquet Connected.
             self._schedule(self.bridge.send_settings(), "send ETS2 slot settings")
 
             plain_identity, self.session_id = self._make_session_identity()
@@ -247,20 +230,13 @@ class ETS2Context(CommonContext):
             logger.info("[ARCHIPELAGO] SUCCESSFULLY CONNECTED TO SERVER")
             logger.info("[ARCHIPELAGO] Player: %s", self.player_name)
             logger.info("[ARCHIPELAGO] Session: %s", self.session_id)
-
             if self.bridge.connected.is_set():
                 logger.info("[ETS2 BRIDGE] SPF bridge: CONNECTED")
                 logger.info("[ETS2] All connections are operational.")
             else:
                 logger.warning("[ETS2 BRIDGE] SPF bridge: WAITING FOR PLUGIN")
-                logger.info("")
-                logger.info("TO CONNECT EURO TRUCK SIMULATOR 2:")
-                logger.info("1. Launch ETS2.")
-                logger.info("2. Make sure SPF Framework is running.")
-                logger.info("3. Make sure the ETS2ArchipelagoTelemetry plugin is enabled.")
-                logger.info("The plugin will automatically connect to the local bridge.")
+                logger.info("Launch ETS2 with SPF Framework and enable ETS2Archipelago.")
                 logger.info("Bridge address: %s:%s", self.bridge.host, self.bridge.port)
-
             logger.info("============================================================")
             logger.info("")
 
@@ -368,7 +344,7 @@ class ETS2Context(CommonContext):
 
         if source_location_id <= 0:
             # Archipelago uses location 0 for source-less / starting inventory items.
-            source_location_name = "Starting inventory"
+            source_location_name = "Inventaire initial / sans location"
         elif source_game:
             try:
                 game_locations = self.location_names.get(source_game, {})

@@ -1,4 +1,3 @@
-
 """Archipelago World implementation for Euro Truck Simulator 2."""
 
 from worlds.AutoWorld import World
@@ -10,7 +9,7 @@ from .web_world import ETS2WebWorld
 
 
 class ETS2World(World):
-    """ETS2 World with base-game city checks and truck unlock rewards."""
+    """ETS2 World with delivery, base-game city, and player-level checks."""
 
     game = GAME_NAME
     options_dataclass = ETS2Options
@@ -36,14 +35,14 @@ class ETS2World(World):
         return items.create_item(self, name)
 
     def get_filler_item_name(self) -> str:
-        # Neutral filler avoids granting extra Quick Job slots simply because
-        # the city-check count exceeds the number of progression rewards.
+        # Neutral filler prevents city/level Locations from granting extra
+        # Quick Job slots unless the corresponding YAML option is enabled.
         return "Nothing"
 
     def fill_slot_data(self) -> dict[str, int]:
         """Expose runtime settings needed by the ETS2 SPF plugin."""
         return {
             "city_discovery_radius": int(self.options.city_discovery_radius.value),
-            "delivery_location_count": self.options.delivery_location_count.value,
+            "delivery_location_count": int(self.options.delivery_location_count.value),
+            "level_location_count": int(self.options.level_location_count.value),
         }
-

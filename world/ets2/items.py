@@ -13,16 +13,11 @@ if TYPE_CHECKING:
     from .world import ETS2World
 
 
-
-
-# Do not change already-published IDs. The two Quick Job IDs are retained from
-# the original smoke-test World. New item IDs are allocated after them.
+# Keep existing item IDs stable for compatibility with generated seeds.
 ITEM_ID_BASE = 0x455453320000  # "ETS2" marker in hexadecimal
 
 # Human-readable Archipelago item name -> bridge item_kind expected by main.cpp.
-# Keep all 26 entries here so their numeric IDs never shift. Four brand-only
-# commands are retained for compatibility with old seeds, but are no longer
-# placed in newly generated item pools (see BRAND_ONLY_TRUCK_ITEMS below).
+# Retain all entries so their numeric IDs never shift.
 TRUCK_ITEM_KIND_BY_NAME: dict[str, str] = {
     "Truck: DAF": "truck_daf",
     "Truck: DAF 2021": "truck_daf_2021",
@@ -52,9 +47,8 @@ TRUCK_ITEM_KIND_BY_NAME: dict[str, str] = {
     "Truck: Volvo FH 2024": "truck_volvo_fh_2024",
 }
 
-# These commands identify only a manufacturer, not a specific truck model.
-# The user has tested at least `cheat truck iveco` and found no in-game effect.
-# Exclude all four equivalent brand-only rewards from new seeds.
+# Commands that identify only a manufacturer, not a specific truck model.
+# Keep their IDs for old seeds but do not place them in new item pools.
 BRAND_ONLY_TRUCK_ITEMS = {
     "Truck: DAF",
     "Truck: Iveco",
@@ -62,24 +56,18 @@ BRAND_ONLY_TRUCK_ITEMS = {
     "Truck: Mercedes-Benz",
 }
 
-# Only these model-specific truck rewards are added to newly generated pools.
 SUPPORTED_TRUCK_ITEM_NAMES = tuple(
     name for name in TRUCK_ITEM_KIND_BY_NAME
     if name not in BRAND_ONLY_TRUCK_ITEMS
 )
 
-# Keep the original item IDs, including the four legacy brand-only entries.
 ITEM_NAME_TO_ID: dict[str, int] = {
     "Temporary Quick Job": ITEM_ID_BASE + 1,
     "Permanent Quick Job": ITEM_ID_BASE + 2,
 }
-
 for offset, item_name in enumerate(TRUCK_ITEM_KIND_BY_NAME, start=3):
     ITEM_NAME_TO_ID[item_name] = ITEM_ID_BASE + offset
 
-# A neutral filler item is needed because the number of city Locations is
-# larger than the fixed progression-item pool. The C++ bridge will acknowledge
-# and deliberately ignore its `no_effect` kind.
 ITEM_NAME_TO_ID["Nothing"] = ITEM_ID_BASE + 100
 
 
@@ -90,8 +78,6 @@ class ETS2Item(Item):
 ITEM_CLASSIFICATIONS: dict[str, ItemClassification] = {
     "Temporary Quick Job": ItemClassification.progression,
     "Permanent Quick Job": ItemClassification.progression,
-    # Keep classifications for legacy IDs so previously generated seeds remain
-    # representable by the World data package.
     **{name: ItemClassification.progression for name in TRUCK_ITEM_KIND_BY_NAME},
     "Nothing": ItemClassification.filler,
 }
@@ -110,24 +96,19 @@ def create_item(world: ETS2World, name: str) -> ETS2Item:
 
 def create_items(world: ETS2World) -> None:
     """Create configured rewards and fill the remaining locations."""
+    permanent_job_count = int(world.options.permanent_quick_job_count.value)
 
-    # Number of Permanent Quick Jobs configured in the YAML.
-    permanent_job_count = int(
-        world.options.permanent_quick_job_count.value
-    )
-
-    # Fixed rewards.
     fixed_item_names = [
         "Temporary Quick Job",
         *("Permanent Quick Job" for _ in range(permanent_job_count)),
         *SUPPORTED_TRUCK_ITEM_NAMES,
     ]
 
-    # Make sure the number of items does not exceed the number of locations.
+    # Count only this player's generated Locations (not every possible
+    # Location name in the static datapackage mapping).
     actual_location_count = len(
         world.get_region(ORIGIN_REGION_NAME).locations
     )
-
     missing_item_count = actual_location_count - len(fixed_item_names)
 
     if missing_item_count < 0:
@@ -138,16 +119,13 @@ def create_items(world: ETS2World) -> None:
             "Reduce the number of Permanent Quick Jobs or add more locations."
         )
 
-    # Add the fixed rewards.
     world.multiworld.itempool.extend(
         world.create_item(name) for name in fixed_item_names
     )
 
-    # Fill the remaining locations.
     use_temporary_jobs = bool(
         world.options.fill_empty_locations_with_temporary_jobs
     )
-
     filler_name = "Temporary Quick Job" if use_temporary_jobs else "Nothing"
 
     world.multiworld.itempool.extend(

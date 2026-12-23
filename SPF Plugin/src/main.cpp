@@ -93,6 +93,21 @@ static constexpr const char* SKILL_FLAG_TOGGLE_SIGNATURE =
 "48 8B D9 "
 "FF 50 50";
 
+// FUN_1404aed60 (RVA 0x004AED60): called by FUN_1404aecf0 only
+// after the game's calculated level differs from the previous level.
+// RCX = player context, EDX = newly calculated level.
+static constexpr const char* LEVEL_CHANGED_SIGNATURE =
+"48 89 5C 24 10 "
+"48 89 74 24 18 "
+"57 "
+"48 83 EC 40 "
+"8B F2 "
+"48 8B F9 "
+"48 8B D1 "
+"48 8B 89 B8 07 00 00";
+
+using LevelChanged_t = void(__fastcall*)(void*, int32_t);
+
 
 // ============================================================
 // GLOBAL STATE
@@ -130,6 +145,9 @@ static SkillFlagToggle_t o_SkillFlagToggle = nullptr;
 
 static SPF_Hook_Handle* g_skillNumericChangeHook = nullptr;
 static SPF_Hook_Handle* g_skillFlagToggleHook = nullptr;
+
+static LevelChanged_t o_LevelChanged = nullptr;
+static SPF_Hook_Handle* g_levelChangedHook = nullptr;
 
 // Use the type stored by SPF_Notification_Params so each queued notification
 // can choose its own severity (success, info, warning, or error).
@@ -229,6 +247,20 @@ static std::atomic<uint64_t> g_deliveryLocationCount{
 };
 
 static std::atomic<bool> g_deliveryLocationCountReceived{ false };
+
+// Number of level progression Locations configured by the Archipelago slot.
+static constexpr uint64_t DEFAULT_LEVEL_LOCATION_COUNT = 36;
+static constexpr uint64_t MAX_LEVEL_LOCATIONS = 150;
+
+static std::atomic<uint64_t> g_levelLocationCount{
+    DEFAULT_LEVEL_LOCATION_COUNT
+};
+
+static std::atomic<bool> g_levelLocationCountReceived{ false };
+
+// Highest level for which a Location check has been queued in this AP session.
+// Protected by g_progressMutex and persisted in the session state file.
+static uint64_t g_highestLevelCheckQueued = 0;
 
 // ============================================================
 // PENDING ARCHIPELAGO LOCATION CHECKS
@@ -1169,12 +1201,13 @@ static bool SavePluginStateLocked()
 
     std::ostringstream output;
 
-    output << "version=3\n";
+    output << "version=4\n";
     output << "session_id=" << g_activeSessionId << "\n";
     output << "next_item_index=" << g_nextItemIndex << "\n";
     output << "permanent_quick_jobs=" << g_permanentQuickJobs << "\n";
     output << "temporary_quick_jobs=" << g_temporaryQuickJobsAvailable << "\n";
     output << "delivery_check_counter=" << g_deliveryCheckCounter << "\n";
+    output << "highest_level_check_queued=" << g_highestLevelCheckQueued << "\n";
 
     // Les checks de villes déjà attribués ne doivent pas être renvoyés
     // après un redémarrage du jeu ou du plugin.
@@ -1223,6 +1256,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
 
     bool hadPreviousSession = false;
     uint64_t runtimeDeliveryCounter = 0;
+    uint64_t runtimeHighestLevelCheckQueued = 0;
     std::set<std::string> runtimeDiscoveredCities;
 
     {
@@ -1233,6 +1267,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
 
         hadPreviousSession = !g_activeSessionId.empty();
         runtimeDeliveryCounter = g_deliveryCheckCounter;
+        runtimeHighestLevelCheckQueued = g_highestLevelCheckQueued;
         runtimeDiscoveredCities = g_discoveredCities;
     }
 
@@ -1240,6 +1275,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     int64_t permanentQuickJobs = 0;
     int64_t temporaryQuickJobs = 0;
     uint64_t deliveryCounter = 0;
+    uint64_t highestLevelCheckQueued = 0;
 
     std::deque<std::string> pendingTruckRewards;
     std::deque<PendingLocationCheck> pendingChecks;
@@ -1260,6 +1296,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     if (!stateFileExists && !hadPreviousSession)
     {
         deliveryCounter = runtimeDeliveryCounter;
+        highestLevelCheckQueued = runtimeHighestLevelCheckQueued;
         discoveredCities = runtimeDiscoveredCities;
 
         std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
@@ -1292,6 +1329,8 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
                     temporaryQuickJobs = std::stoll(value);
                 else if (key == "delivery_check_counter")
                     deliveryCounter = std::stoull(value);
+                else if (key == "highest_level_check_queued")
+                    highestLevelCheckQueued = std::stoull(value);
                 else if (key == "discovered_city")
                 {
                     // Ne conserver que les villes reconnues par la liste du World.
@@ -1352,12 +1391,17 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
 
         if (!stateFileExists && !hadPreviousSession)
         {
-            // Conserver aussi les villes qui auraient été traitées après
-            // la première copie runtimeDiscoveredCities.
+            // Preserve runtime progress that may have arrived while the new
+            // Archipelago session state was being initialized.
             discoveredCities.insert(
                 g_discoveredCities.begin(),
                 g_discoveredCities.end()
             );
+            highestLevelCheckQueued =
+                (std::max)(
+                    highestLevelCheckQueued,
+                    g_highestLevelCheckQueued
+                    );
         }
 
         g_activeSessionId = sessionId;
@@ -1365,6 +1409,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         g_permanentQuickJobs = permanentQuickJobs;
         g_temporaryQuickJobsAvailable = temporaryQuickJobs;
         g_deliveryCheckCounter = deliveryCounter;
+        g_highestLevelCheckQueued = std::min<uint64_t>(highestLevelCheckQueued, MAX_LEVEL_LOCATIONS);
         g_pendingTruckRewards = std::move(pendingTruckRewards);
         g_discoveredCities = std::move(discoveredCities);
 
@@ -1406,10 +1451,11 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     std::snprintf(
         buffer,
         sizeof(buffer),
-        "[AP STATE] Session restored | nextItemIndex=%llu | permanent=%lld | temporary=%lld | pendingChecks=%llu",
+        "[AP STATE] Session restored | nextItemIndex=%llu | permanent=%lld | temporary=%lld | highestLevelCheck=%llu | pendingChecks=%llu",
         static_cast<unsigned long long>(nextItemIndex),
         static_cast<long long>(permanentQuickJobs),
         static_cast<long long>(temporaryQuickJobs),
+        static_cast<unsigned long long>(g_highestLevelCheckQueued),
         static_cast<unsigned long long>(pendingCount)
     );
 
@@ -1525,6 +1571,103 @@ static void QueueDeliveryLocationCheck()
 }
 
 
+
+// ============================================================
+// LEVEL PROGRESSION -> ARCHIPELAGO LOCATION CHECKS
+// ============================================================
+
+static void QueueLevelLocationChecks(int32_t reachedLevel)
+{
+    if (reachedLevel <= 0)
+        return;
+
+    const uint64_t configuredCount =
+        g_levelLocationCount.load(std::memory_order_relaxed);
+
+    if (configuredCount == 0)
+        return;
+
+    const uint64_t targetLevel = std::min<uint64_t>(
+        static_cast<uint64_t>(reachedLevel),
+        configuredCount
+    );
+
+    uint64_t firstNewLevel = 0;
+    bool saved = true;
+
+    {
+        // Lock order matches SavePluginStateLocked and city discovery:
+        // progress first, then location queue.
+        std::lock_guard<std::mutex> progressLock(g_progressMutex);
+
+        if (targetLevel <= g_highestLevelCheckQueued)
+        {
+            return;
+        }
+
+        firstNewLevel = g_highestLevelCheckQueued + 1;
+
+        {
+            std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
+
+            for (uint64_t level = firstNewLevel; level <= targetLevel; ++level)
+            {
+                const std::string locationName =
+                    "Level Reached: " + std::to_string(level);
+                const std::string eventId =
+                    "ets2-level-" + std::to_string(level);
+                const std::string jsonLine =
+                    "{\"type\":\"location_check\","
+                    "\"event_id\":\"" + eventId + "\","
+                    "\"location_name\":\"" + locationName + "\"}\n";
+
+                g_pendingLocationChecks.push_back({
+                    eventId,
+                    locationName,
+                    jsonLine,
+                    std::chrono::steady_clock::now()
+                    });
+            }
+        }
+
+        // The high-water mark and all corresponding pending checks are saved
+        // together, so a restart cannot award the same level twice.
+        g_highestLevelCheckQueued = targetLevel;
+        saved = SavePluginStateLocked();
+    }
+
+    for (uint64_t level = firstNewLevel; level <= targetLevel; ++level)
+    {
+        char buffer[320]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP LEVEL] Level check queued | Level=%llu | Location=Level Reached: %llu | EventID=ets2-level-%llu",
+            static_cast<unsigned long long>(level),
+            static_cast<unsigned long long>(level),
+            static_cast<unsigned long long>(level)
+        );
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
+
+    if (static_cast<uint64_t>(reachedLevel) > configuredCount)
+    {
+        char buffer[256]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP LEVEL] Reached level %d exceeds configured Location limit (%llu); checks capped",
+            reachedLevel,
+            static_cast<unsigned long long>(configuredCount)
+        );
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
+
+    if (!saved)
+    {
+        LogMessage(SPF_LOG_ERROR, "[AP LEVEL] Failed to persist level progression checks");
+    }
+}
 
 // ============================================================
 // CITY DISCOVERY - PROXIMITY -> ARCHIPELAGO LOCATION CHECK
@@ -1926,6 +2069,39 @@ static void ApplyDeliveryLocationCountFromMessage(
             previous != rawCount ? " (updated)" : ""
         );
 
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
+}
+
+static void ApplyLevelLocationCountFromMessage(const std::string& message)
+{
+    uint64_t rawCount = 0;
+
+    if (!GetJsonUInt64Field(message, "level_location_count", rawCount))
+        return;
+
+    if (rawCount > MAX_LEVEL_LOCATIONS)
+    {
+        LogMessage(
+            SPF_LOG_WARN,
+            "[LEVEL CONFIG] Ignored level_location_count outside allowed range (0-150)"
+        );
+        return;
+    }
+
+    const uint64_t previous = g_levelLocationCount.exchange(rawCount);
+    const bool firstConfiguration = !g_levelLocationCountReceived.exchange(true);
+
+    if (firstConfiguration || previous != rawCount)
+    {
+        char buffer[192]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[LEVEL CONFIG] Level Location count received from slot: %llu%s",
+            static_cast<unsigned long long>(rawCount),
+            previous != rawCount ? " (updated)" : ""
+        );
         LogMessage(SPF_LOG_INFO, buffer);
     }
 }
@@ -2646,6 +2822,7 @@ static void ArchipelagoBridgeWorker()
 
                     ApplyCityDiscoveryRadiusFromMessage(line);
                     ApplyDeliveryLocationCountFromMessage(line);
+                    ApplyLevelLocationCountFromMessage(line);
                     ApplyPlayerNameFromMessage(line);
 
                     const std::string sessionId =
@@ -2698,6 +2875,7 @@ static void ArchipelagoBridgeWorker()
                 {
                     ApplyCityDiscoveryRadiusFromMessage(line);
                     ApplyDeliveryLocationCountFromMessage(line);
+                    ApplyLevelLocationCountFromMessage(line);
                     ApplyPlayerNameFromMessage(line);
                     const std::string settingsSessionId = GetJsonStringField(line, "session_id");
                     if (!settingsSessionId.empty())
@@ -3122,6 +3300,99 @@ static bool ReadMemoryInt64(
 
     value = hooks->Memory_ReadInt64(address);
     return true;
+}
+
+// ============================================================
+// LEVEL PROGRESSION - LEVEL CHANGE CALLBACK DETOUR
+// Target: FUN_1404aed60 (RVA 0x004AED60)
+//
+// FUN_1404aecf0 calculates the old and new levels and calls this function
+// only when they differ. The second argument is the newly calculated level.
+// Keep the original game function intact; the detour queues AP level checks.
+// ============================================================
+
+static void __fastcall Detour_LevelChanged(
+    void* playerContext,
+    int32_t newLevel
+)
+{
+    if (!o_LevelChanged)
+        return;
+
+    // Preserve all vanilla behavior before queuing the corresponding AP checks.
+    o_LevelChanged(playerContext, newLevel);
+
+    QueueLevelLocationChecks(newLevel);
+}
+
+static void RegisterLevelChangedHook(const SPF_Core_API* coreAPI)
+{
+    if (g_levelChangedHook)
+        return;
+
+    if (!coreAPI || !coreAPI->hooks)
+    {
+        LogMessage(SPF_LOG_ERROR, "[LEVEL HOOK] SPF Hooks API unavailable");
+        return;
+    }
+
+    const SPF_Hooks_API* hooks = coreAPI->hooks;
+    if (!hooks->Hook_FindPattern || !hooks->Hook_Register)
+    {
+        LogMessage(SPF_LOG_ERROR, "[LEVEL HOOK] Required hook functions unavailable");
+        return;
+    }
+
+    const uintptr_t match =
+        hooks->Hook_FindPattern(LEVEL_CHANGED_SIGNATURE);
+
+    if (!match)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[LEVEL HOOK] FUN_1404aed60 signature not found"
+        );
+        return;
+    }
+
+    if (hooks->Hook_GetFunctionStart)
+    {
+        const uintptr_t functionStart = hooks->Hook_GetFunctionStart(match);
+        if (functionStart != match)
+        {
+            LogMessage(
+                SPF_LOG_ERROR,
+                "[LEVEL HOOK] Signature did not resolve to function start"
+            );
+            return;
+        }
+    }
+
+    o_LevelChanged = nullptr;
+    g_levelChangedHook = hooks->Hook_Register(
+        PLUGIN_NAME,
+        "Player_Level_Changed",
+        "Progression - Detect Level Changes",
+        reinterpret_cast<void*>(&Detour_LevelChanged),
+        reinterpret_cast<void**>(&o_LevelChanged),
+        LEVEL_CHANGED_SIGNATURE,
+        true
+    );
+
+    if (g_levelChangedHook && o_LevelChanged)
+    {
+        LogMessage(
+            SPF_LOG_INFO,
+            "[LEVEL HOOK] Registered FUN_1404aed60 | Original function preserved | Archipelago level checks enabled"
+        );
+    }
+    else
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[LEVEL HOOK] Registration failed or original function unavailable"
+        );
+    }
 }
 
 // ============================================================
@@ -4185,6 +4456,11 @@ static void OnActivated(const SPF_Core_API* coreAPI)
     // Vanilla skill allocation is blocked by both mutation detours.
     RegisterSkillMutationHooks(coreAPI);
 
+
+    // FUN_1404aecf0 calls this after its old-level/new-level comparison.
+    // The detour preserves vanilla behavior and queues durable AP level checks.
+    RegisterLevelChangedHook(coreAPI);
+
     // ========================================================
     // INITIALISATION DE LA TELEMETRIE
     // ========================================================
@@ -4292,6 +4568,9 @@ static void OnUnload()
 
     g_skillNumericChangeHook = nullptr;
     g_skillFlagToggleHook = nullptr;
+
+    g_levelChangedHook = nullptr;
+    o_LevelChanged = nullptr;
 
     {
         std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
