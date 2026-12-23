@@ -41,6 +41,7 @@
 #include <fstream>
 #include <sstream>
 #include <exception>
+#include <intrin.h>
 
 #pragma comment(lib, "Ws2_32.lib")
 
@@ -221,6 +222,12 @@ static std::deque<std::string> g_pendingTruckRewards;
 // Le monde doit être chargé et aucune mission ne doit être active
 // avant d'envoyer une commande "cheat truck".
 static std::atomic<bool> g_gameWorldReady{ false };
+
+// Skill warnings are disabled until an actual level transition to level 1 or higher
+// has been observed. The game-world gate is checked separately at dispatch time.
+static std::atomic<bool> g_skillBlockWarningArmed{ false };
+static std::atomic<int64_t> g_lastSkillBlockWarningAtMs{ 0 };
+static constexpr int64_t SKILL_BLOCK_WARNING_COOLDOWN_MS = 1000;
 
 // Etat précédent de SPF_JobData::on_job.
 static bool g_jobStateInitialized = false;
@@ -2165,6 +2172,75 @@ static void EnqueueUiNotification(
     LogMessage(SPF_LOG_INFO, buffer);
 }
 
+// Queue the skill warning only after both conditions are met:
+// - SPF has reported that the game world is ready;
+// - ETS2 has reported a level transition to level 1 or higher.
+// Calls from initialization/internal game paths are collapsed by a short cooldown.
+static void QueueSkillBlockWarningIfEligible(
+    const char* source,
+    uintptr_t callerAddress
+)
+{
+    if (!g_gameWorldReady.load(std::memory_order_acquire))
+        return;
+
+    if (!g_skillBlockWarningArmed.load(std::memory_order_acquire))
+        return;
+
+    const int64_t nowMs = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count()
+        );
+
+    int64_t previousMs = g_lastSkillBlockWarningAtMs.load(
+        std::memory_order_relaxed
+    );
+
+    for (;;)
+    {
+        if (previousMs != 0 &&
+            nowMs - previousMs < SKILL_BLOCK_WARNING_COOLDOWN_MS)
+        {
+            return;
+        }
+
+        if (g_lastSkillBlockWarningAtMs.compare_exchange_weak(
+            previousMs,
+            nowMs,
+            std::memory_order_acq_rel,
+            std::memory_order_relaxed
+        ))
+        {
+            break;
+        }
+    }
+
+    EnqueueUiNotification(
+        "SKILL BLOCKED BY ARCHIPELAGO\n"
+        "Skill upgrades are Archipelago items.\n"
+        "Press ESC to leave this screen.",
+        SPF_NOTIFICATION_WARNING
+    );
+
+    const uintptr_t gameBase = reinterpret_cast<uintptr_t>(
+        GetModuleHandleW(nullptr)
+        );
+    const uintptr_t callerRva =
+        callerAddress >= gameBase ? callerAddress - gameBase : 0;
+
+    char buffer[320]{};
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "[SKILL BLOCK] Warning queued | Source=%s | CallerRVA=0x%llX | Cooldown=%lldms",
+        source ? source : "unknown",
+        static_cast<unsigned long long>(callerRva),
+        static_cast<long long>(SKILL_BLOCK_WARNING_COOLDOWN_MS)
+    );
+    LogMessage(SPF_LOG_INFO, buffer);
+}
+
 static void QueueReceivedItemNotification(
     const std::string& itemName,
     const std::string& sourcePlayerName,
@@ -3306,8 +3382,28 @@ static void __fastcall Detour_LevelChanged(
     if (!o_LevelChanged)
         return;
 
-    // Preserve all vanilla behavior before queuing the corresponding AP checks.
+    // Preserve all vanilla behavior before updating Archipelago state.
     o_LevelChanged(playerContext, newLevel);
+
+    // Enable skill warnings as soon as ETS2 reports a transition into level 1 or higher.
+    if (newLevel >= 1 &&
+        g_gameWorldReady.load(std::memory_order_acquire))
+    {
+        const bool wasAlreadyArmed =
+            g_skillBlockWarningArmed.exchange(true, std::memory_order_acq_rel);
+
+        if (!wasAlreadyArmed)
+        {
+            char buffer[192]{};
+            std::snprintf(
+                buffer,
+                sizeof(buffer),
+                "[SKILL BLOCK] Warning armed after in-world level-up | NewLevel=%d",
+                newLevel
+            );
+            LogMessage(SPF_LOG_INFO, buffer);
+        }
+    }
 
     QueueLevelLocationChecks(newLevel);
 }
@@ -3589,23 +3685,33 @@ static void __fastcall Detour_SkillsApplyRequest(
 // either the pending skill value or available skill points are changed.
 // ============================================================
 
-static uint8_t __fastcall Detour_SkillNumericChange(
+static __declspec(noinline) uint8_t __fastcall Detour_SkillNumericChange(
     void* skill,
     int32_t* availablePoints,
     int32_t requestedLevel)
 {
+    const uintptr_t callerAddress = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    QueueSkillBlockWarningIfEligible("numeric", callerAddress);
+
     static std::atomic<uint64_t> callCount{ 0 };
     const uint64_t call =
         callCount.fetch_add(1, std::memory_order_relaxed) + 1;
 
-    if (call <= 100)
+    if (call <= 30)
     {
+        const uintptr_t gameBase = reinterpret_cast<uintptr_t>(
+            GetModuleHandleW(nullptr)
+            );
+        const uintptr_t callerRva =
+            callerAddress >= gameBase ? callerAddress - gameBase : 0;
+
         char buffer[384]{};
         std::snprintf(
             buffer,
             sizeof(buffer),
-            "[SKILL BLOCK] Numeric allocation denied | Call=%llu | Object=%p | PointsPtr=%p | RequestedLevel=%d",
+            "[SKILL BLOCK] Numeric allocation denied | Call=%llu | CallerRVA=0x%llX | Object=%p | PointsPtr=%p | RequestedLevel=%d",
             static_cast<unsigned long long>(call),
+            static_cast<unsigned long long>(callerRva),
             skill,
             availablePoints,
             requestedLevel
@@ -3618,23 +3724,33 @@ static uint8_t __fastcall Detour_SkillNumericChange(
     return 0;
 }
 
-static uint8_t __fastcall Detour_SkillFlagToggle(
+static __declspec(noinline) uint8_t __fastcall Detour_SkillFlagToggle(
     void* skill,
     int32_t* availablePoints,
     uint32_t optionIndex)
 {
+    const uintptr_t callerAddress = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    QueueSkillBlockWarningIfEligible("flag", callerAddress);
+
     static std::atomic<uint64_t> callCount{ 0 };
     const uint64_t call =
         callCount.fetch_add(1, std::memory_order_relaxed) + 1;
 
-    if (call <= 100)
+    if (call <= 30)
     {
+        const uintptr_t gameBase = reinterpret_cast<uintptr_t>(
+            GetModuleHandleW(nullptr)
+            );
+        const uintptr_t callerRva =
+            callerAddress >= gameBase ? callerAddress - gameBase : 0;
+
         char buffer[384]{};
         std::snprintf(
             buffer,
             sizeof(buffer),
-            "[SKILL BLOCK] Flag allocation denied | Call=%llu | Object=%p | PointsPtr=%p | Option=%u",
+            "[SKILL BLOCK] Flag allocation denied | Call=%llu | CallerRVA=0x%llX | Object=%p | PointsPtr=%p | Option=%u",
             static_cast<unsigned long long>(call),
+            static_cast<unsigned long long>(callerRva),
             skill,
             availablePoints,
             optionIndex
@@ -3643,8 +3759,7 @@ static uint8_t __fastcall Detour_SkillFlagToggle(
     }
 
     // Deliberately do not call o_SkillFlagToggle.
-    // The original function changes the pending bitmask and increments/decrements
-    // the available skill-point counter.
+    // The original function changes the pending bitmask and skill-point counter.
     return 0;
 }
 
@@ -4180,6 +4295,7 @@ static void DrawNotificationPump(
         return;
 
     PendingUiNotification notification;
+    size_t remainingAfterDequeue = 0;
 
     {
         std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
@@ -4189,7 +4305,19 @@ static void DrawNotificationPump(
 
         notification = std::move(g_pendingUiNotifications.front());
         g_pendingUiNotifications.pop_front();
+        remainingAfterDequeue = g_pendingUiNotifications.size();
     }
+
+    char dispatchBuffer[256]{};
+    std::snprintf(
+        dispatchBuffer,
+        sizeof(dispatchBuffer),
+        "[AP UI DEBUG] Dispatching notification | Type=%d | Length=%llu | Remaining=%llu",
+        static_cast<int>(notification.type),
+        static_cast<unsigned long long>(notification.message.size()),
+        static_cast<unsigned long long>(remainingAfterDequeue)
+    );
+    LogMessage(SPF_LOG_INFO, dispatchBuffer);
 
     SPF_Notification_Params params{};
 
@@ -4241,10 +4369,15 @@ static void DrawNotificationPump(
         return;
     }
 
-    LogMessage(
-        SPF_LOG_INFO,
-        "[AP UI] SPF notification created successfully"
+    char successBuffer[192]{};
+    std::snprintf(
+        successBuffer,
+        sizeof(successBuffer),
+        "[AP UI] SPF notification created successfully | Type=%d | Length=%llu",
+        static_cast<int>(notification.type),
+        static_cast<unsigned long long>(notification.message.size())
     );
+    LogMessage(SPF_LOG_INFO, successBuffer);
 
     // Espacer les notifications pour éviter de saturer l'écran.
     nextNotificationAt =
@@ -4254,6 +4387,8 @@ static void DrawNotificationPump(
 
 static void OnRegisterUI(SPF_UI_API* ui)
 {
+    LogMessage(SPF_LOG_INFO, "[AP UI DEBUG] OnRegisterUI invoked");
+
     if (!ui || !ui->UI_RegisterDrawCallbackWithFlags)
     {
         LogMessage(
@@ -4281,6 +4416,8 @@ static void OnRegisterUI(SPF_UI_API* ui)
         nullptr,
         flags
     );
+
+    LogMessage(SPF_LOG_INFO, "[AP UI DEBUG] Draw callback registration requested");
 
     // S'assurer que la fenêtre de traitement reste visible.
     if (ui->UI_GetWindowHandle && ui->UI_SetVisibility)
@@ -4514,6 +4651,8 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 static void OnUnload()
 {
     g_gameWorldReady.store(false);
+    g_skillBlockWarningArmed.store(false, std::memory_order_release);
+    g_lastSkillBlockWarningAtMs.store(0, std::memory_order_release);
     g_apSlotReady.store(false);
     g_cityCacheReady = false;
     g_cities.clear();
