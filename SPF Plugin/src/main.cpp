@@ -304,6 +304,7 @@ static std::mutex g_apPlayerNameMutex;
 static std::string g_apPlayerName = "Archipelago";
 static std::mutex g_uiNotificationMutex;
 static std::deque<PendingUiNotification> g_pendingUiNotifications;
+static constexpr size_t MAX_PENDING_UI_NOTIFICATIONS = 64;
 static constexpr const char* UI_NOTIFICATION_WINDOW_ID = "NotificationPump";
 
 // Forward declarations shared by the bridge and telemetry handlers.
@@ -1397,11 +1398,10 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
                 g_discoveredCities.begin(),
                 g_discoveredCities.end()
             );
-            highestLevelCheckQueued =
-                (std::max)(
-                    highestLevelCheckQueued,
-                    g_highestLevelCheckQueued
-                    );
+            highestLevelCheckQueued = (std::max)(
+                highestLevelCheckQueued,
+                g_highestLevelCheckQueued
+                );
         }
 
         g_activeSessionId = sessionId;
@@ -1409,7 +1409,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         g_permanentQuickJobs = permanentQuickJobs;
         g_temporaryQuickJobsAvailable = temporaryQuickJobs;
         g_deliveryCheckCounter = deliveryCounter;
-        g_highestLevelCheckQueued = std::min<uint64_t>(highestLevelCheckQueued, MAX_LEVEL_LOCATIONS);
+        g_highestLevelCheckQueued = (std::min<uint64_t>)(highestLevelCheckQueued, MAX_LEVEL_LOCATIONS);
         g_pendingTruckRewards = std::move(pendingTruckRewards);
         g_discoveredCities = std::move(discoveredCities);
 
@@ -1439,11 +1439,11 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     }
 
     SetQuickJobsDisplayLimit(
-        std::clamp<int64_t>(
+        (std::clamp<int64_t>)(
             permanentQuickJobs + temporaryQuickJobs,
             0,
             MAX_QUICK_JOBS
-        )
+            )
     );
 
     char buffer[256];
@@ -1587,10 +1587,10 @@ static void QueueLevelLocationChecks(int32_t reachedLevel)
     if (configuredCount == 0)
         return;
 
-    const uint64_t targetLevel = std::min<uint64_t>(
+    const uint64_t targetLevel = (std::min<uint64_t>)(
         static_cast<uint64_t>(reachedLevel),
         configuredCount
-    );
+        );
 
     uint64_t firstNewLevel = 0;
     bool saved = true;
@@ -2144,9 +2144,12 @@ static void EnqueueUiNotification(
     {
         std::lock_guard<std::mutex> lock(g_uiNotificationMutex);
 
-        // Conserver le message et son niveau dans l'ordre d'arrivée.
-        g_pendingUiNotifications.push_back({ notification, type });
+        // Keep the queue bounded. When full, discard the oldest pending
+        // notification so newer Archipelago item notifications can pass.
+        if (g_pendingUiNotifications.size() >= MAX_PENDING_UI_NOTIFICATIONS)
+            g_pendingUiNotifications.pop_front();
 
+        g_pendingUiNotifications.push_back({ notification, type });
         pendingCount = g_pendingUiNotifications.size();
     }
 
@@ -2160,22 +2163,6 @@ static void EnqueueUiNotification(
     );
 
     LogMessage(SPF_LOG_INFO, buffer);
-}
-
-static void QueueSkillBlockWarning()
-{
-    // Queue one orange warning for every blocked skill-allocation attempt.
-    EnqueueUiNotification(
-        "SKILL BLOCKED BY ARCHIPELAGO\n"
-        "Skill upgrades are Archipelago items.\n"
-        "Press ESC to leave this screen.",
-        SPF_NOTIFICATION_WARNING
-    );
-
-    LogMessage(
-        SPF_LOG_INFO,
-        "[SKILL BLOCK] User warning queued through SPF UI"
-    );
 }
 
 static void QueueReceivedItemNotification(
@@ -2462,11 +2449,11 @@ static bool HandleReceivedItem(
             }
         }
 
-        newLimit = std::clamp<int64_t>(
+        newLimit = (std::clamp<int64_t>)(
             g_permanentQuickJobs + g_temporaryQuickJobsAvailable,
             0,
             MAX_QUICK_JOBS
-        );
+            );
 
         permanentCount = g_permanentQuickJobs;
         temporaryCount = g_temporaryQuickJobsAvailable;
@@ -3607,8 +3594,6 @@ static uint8_t __fastcall Detour_SkillNumericChange(
     int32_t* availablePoints,
     int32_t requestedLevel)
 {
-    QueueSkillBlockWarning();
-
     static std::atomic<uint64_t> callCount{ 0 };
     const uint64_t call =
         callCount.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3638,8 +3623,6 @@ static uint8_t __fastcall Detour_SkillFlagToggle(
     int32_t* availablePoints,
     uint32_t optionIndex)
 {
-    QueueSkillBlockWarning();
-
     static std::atomic<uint64_t> callCount{ 0 };
     const uint64_t call =
         callCount.fetch_add(1, std::memory_order_relaxed) + 1;
