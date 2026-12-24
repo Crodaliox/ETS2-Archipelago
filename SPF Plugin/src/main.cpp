@@ -269,6 +269,26 @@ static std::atomic<bool> g_levelLocationCountReceived{ false };
 // Protected by g_progressMutex and persisted in the session state file.
 static uint64_t g_highestLevelCheckQueued = 0;
 
+// Number of Archipelago skill-upgrade items received for each ETS2 skill.
+// Five counters represent numeric ranks; ADR uses its counter to unlock the
+// first N ADR option bits. All counters are persisted per AP session.
+static constexpr uint32_t MAX_SKILL_UPGRADES_PER_CATEGORY = 6;
+static constexpr const char* SKILL_STATE_KEYS[] = {
+    "skill_upgrade_long_distance",
+    "skill_upgrade_high_value",
+    "skill_upgrade_fragile",
+    "skill_upgrade_just_in_time",
+    "skill_upgrade_eco_driving",
+    "skill_upgrade_adr"
+};
+static uint32_t g_skillUpgradeCounts[6]{};
+// Snapshot of the profile's vanilla skill values captured before the first AP
+// upgrade. Keeping it per session makes AP upgrades additive without ever
+// reducing skills that were already present in the profile.
+static uint32_t g_skillBaseValues[6]{};
+static bool g_skillBaseValuesInitialized = false;
+static std::atomic<bool> g_skillRefreshRequested{ false };
+
 // ============================================================
 // PENDING ARCHIPELAGO LOCATION CHECKS
 // ============================================================
@@ -327,6 +347,7 @@ static void QueueReceivedItemNotification(
 );
 static bool HandleReceivedItem(const std::string& message, SOCKET socketHandle);
 static void ProcessPendingTruckRewards();
+static void ProcessPendingSkillUpgrades();
 static void QueueCityDiscoveryLocationCheck(const std::string& cityName);
 static void ProcessCityProximity();
 static void OnTruckData(const SPF_TruckData* truckData, void* userData);
@@ -424,6 +445,29 @@ static bool IsKnownTruckId(const std::string& truckId)
     }
 
     return false;
+}
+
+// Return the skill-state index associated with an Archipelago item kind.
+// Array order matches the six objects observed in the skill-screen collection:
+// Long Distance, High Value, Fragile, Just-in-Time, Eco Driving, ADR.
+static int GetSkillIndexForItemKind(const std::string& itemKind)
+{
+    static constexpr const char* SKILL_ITEM_KINDS[] = {
+        "skill_long_distance",
+        "skill_high_value",
+        "skill_fragile",
+        "skill_just_in_time",
+        "skill_eco_driving",
+        "skill_adr"
+    };
+
+    for (int i = 0; i < 6; ++i)
+    {
+        if (itemKind == SKILL_ITEM_KINDS[i])
+            return i;
+    }
+
+    return -1;
 }
 
 // ============================================================
@@ -1118,6 +1162,30 @@ static bool IsReadableRange(uintptr_t address, size_t size)
     return size <= regionEnd - address;
 }
 
+static bool IsExecutableAddress(uintptr_t address)
+{
+    if (!address)
+        return false;
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(
+        reinterpret_cast<LPCVOID>(address),
+        &mbi,
+        sizeof(mbi)) != sizeof(mbi))
+    {
+        return false;
+    }
+
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return false;
+
+    const DWORD protection = mbi.Protect & 0xFF;
+    return protection == PAGE_EXECUTE ||
+        protection == PAGE_EXECUTE_READ ||
+        protection == PAGE_EXECUTE_READWRITE ||
+        protection == PAGE_EXECUTE_WRITECOPY;
+}
+
 
 static void TraceSkillStateGetters()
 {
@@ -1334,13 +1402,19 @@ static bool SavePluginStateLocked()
 
     std::ostringstream output;
 
-    output << "version=4\n";
+    output << "version=5\n";
     output << "session_id=" << g_activeSessionId << "\n";
     output << "next_item_index=" << g_nextItemIndex << "\n";
     output << "permanent_quick_jobs=" << g_permanentQuickJobs << "\n";
     output << "temporary_quick_jobs=" << g_temporaryQuickJobsAvailable << "\n";
     output << "delivery_check_counter=" << g_deliveryCheckCounter << "\n";
     output << "highest_level_check_queued=" << g_highestLevelCheckQueued << "\n";
+    for (size_t i = 0; i < 6; ++i)
+    {
+        output << SKILL_STATE_KEYS[i] << "=" << g_skillUpgradeCounts[i] << "\n";
+        output << "skill_base_" << i << "=" << g_skillBaseValues[i] << "\n";
+    }
+    output << "skill_base_initialized=" << (g_skillBaseValuesInitialized ? 1 : 0) << "\n";
 
     // Les checks de villes déjà attribués ne doivent pas être renvoyés
     // après un redémarrage du jeu ou du plugin.
@@ -1409,6 +1483,9 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     int64_t temporaryQuickJobs = 0;
     uint64_t deliveryCounter = 0;
     uint64_t highestLevelCheckQueued = 0;
+    uint32_t skillUpgradeCounts[6]{};
+    uint32_t skillBaseValues[6]{};
+    bool skillBaseValuesInitialized = false;
 
     std::deque<std::string> pendingTruckRewards;
     std::deque<PendingLocationCheck> pendingChecks;
@@ -1464,6 +1541,32 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
                     deliveryCounter = std::stoull(value);
                 else if (key == "highest_level_check_queued")
                     highestLevelCheckQueued = std::stoull(value);
+                else if (key == SKILL_STATE_KEYS[0])
+                    skillUpgradeCounts[0] = static_cast<uint32_t>((std::min<uint64_t>)(std::stoull(value), MAX_SKILL_UPGRADES_PER_CATEGORY));
+                else if (key == SKILL_STATE_KEYS[1])
+                    skillUpgradeCounts[1] = static_cast<uint32_t>((std::min<uint64_t>)(std::stoull(value), MAX_SKILL_UPGRADES_PER_CATEGORY));
+                else if (key == SKILL_STATE_KEYS[2])
+                    skillUpgradeCounts[2] = static_cast<uint32_t>((std::min<uint64_t>)(std::stoull(value), MAX_SKILL_UPGRADES_PER_CATEGORY));
+                else if (key == SKILL_STATE_KEYS[3])
+                    skillUpgradeCounts[3] = static_cast<uint32_t>((std::min<uint64_t>)(std::stoull(value), MAX_SKILL_UPGRADES_PER_CATEGORY));
+                else if (key == SKILL_STATE_KEYS[4])
+                    skillUpgradeCounts[4] = static_cast<uint32_t>((std::min<uint64_t>)(std::stoull(value), MAX_SKILL_UPGRADES_PER_CATEGORY));
+                else if (key == SKILL_STATE_KEYS[5])
+                    skillUpgradeCounts[5] = static_cast<uint32_t>((std::min<uint64_t>)(std::stoull(value), MAX_SKILL_UPGRADES_PER_CATEGORY));
+                else if (key == "skill_base_initialized")
+                    skillBaseValuesInitialized = (std::stoull(value) != 0);
+                else if (key == "skill_base_0")
+                    skillBaseValues[0] = static_cast<uint32_t>(std::stoull(value));
+                else if (key == "skill_base_1")
+                    skillBaseValues[1] = static_cast<uint32_t>(std::stoull(value));
+                else if (key == "skill_base_2")
+                    skillBaseValues[2] = static_cast<uint32_t>(std::stoull(value));
+                else if (key == "skill_base_3")
+                    skillBaseValues[3] = static_cast<uint32_t>(std::stoull(value));
+                else if (key == "skill_base_4")
+                    skillBaseValues[4] = static_cast<uint32_t>(std::stoull(value));
+                else if (key == "skill_base_5")
+                    skillBaseValues[5] = static_cast<uint32_t>(std::stoull(value));
                 else if (key == "discovered_city")
                 {
                     // Ne conserver que les villes reconnues par la liste du World.
@@ -1542,6 +1645,13 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         g_temporaryQuickJobsAvailable = temporaryQuickJobs;
         g_deliveryCheckCounter = deliveryCounter;
         g_highestLevelCheckQueued = (std::min<uint64_t>)(highestLevelCheckQueued, MAX_LEVEL_LOCATIONS);
+        for (size_t i = 0; i < 6; ++i)
+        {
+            g_skillUpgradeCounts[i] = skillUpgradeCounts[i];
+            g_skillBaseValues[i] = skillBaseValues[i];
+        }
+        g_skillBaseValuesInitialized = skillBaseValuesInitialized;
+        g_skillRefreshRequested.store(true, std::memory_order_release);
         g_pendingTruckRewards = std::move(pendingTruckRewards);
         g_discoveredCities = std::move(discoveredCities);
 
@@ -2572,6 +2682,8 @@ static bool HandleReceivedItem(
     int64_t permanentCount = 0;
     int64_t temporaryCount = 0;
     size_t pendingTruckCount = 0;
+    int receivedSkillIndex = -1;
+    uint32_t receivedSkillCount = 0;
 
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
@@ -2603,6 +2715,9 @@ static bool HandleReceivedItem(
             const int64_t previousTemporary = g_temporaryQuickJobsAvailable;
             const uint64_t previousIndex = g_nextItemIndex;
             const size_t previousTruckQueueSize = g_pendingTruckRewards.size();
+            uint32_t previousSkillUpgradeCounts[6]{};
+            for (size_t i = 0; i < 6; ++i)
+                previousSkillUpgradeCounts[i] = g_skillUpgradeCounts[i];
 
             if (itemKind == "temporary_quick_job")
             {
@@ -2625,6 +2740,18 @@ static bool HandleReceivedItem(
                 // lorsque le monde est chargé et qu'aucune mission n'est active.
                 g_pendingTruckRewards.emplace_back(truckId);
             }
+            else if ((receivedSkillIndex = GetSkillIndexForItemKind(itemKind)) >= 0)
+            {
+                // The durable per-skill counter is the desired final rank/count.
+                // Applying it from OnUpdate is idempotent, including after a crash
+                // between modifying ETS2 memory and saving plugin state.
+                if (g_skillUpgradeCounts[receivedSkillIndex] < MAX_SKILL_UPGRADES_PER_CATEGORY)
+                    ++g_skillUpgradeCounts[receivedSkillIndex];
+                else
+                    unsupported = true; // Category already reached its six upgrades.
+
+                receivedSkillCount = g_skillUpgradeCounts[receivedSkillIndex];
+            }
             else
             {
                 // Unknown item kinds are deliberately ignored but acknowledged,
@@ -2641,6 +2768,8 @@ static bool HandleReceivedItem(
                 g_temporaryQuickJobsAvailable = previousTemporary;
                 g_nextItemIndex = previousIndex;
                 g_pendingTruckRewards.resize(previousTruckQueueSize);
+                for (size_t i = 0; i < 6; ++i)
+                    g_skillUpgradeCounts[i] = previousSkillUpgradeCounts[i];
 
                 LogMessage(
                     SPF_LOG_ERROR,
@@ -2660,6 +2789,9 @@ static bool HandleReceivedItem(
         temporaryCount = g_temporaryQuickJobsAvailable;
         pendingTruckCount = g_pendingTruckRewards.size();
     }
+
+    if (!duplicate && receivedSkillIndex >= 0 && !unsupported)
+        g_skillRefreshRequested.store(true, std::memory_order_release);
 
     if (outOfOrder)
     {
@@ -2737,6 +2869,30 @@ static bool HandleReceivedItem(
     );
 
     LogMessage(unsupported ? SPF_LOG_WARN : SPF_LOG_INFO, logBuffer);
+
+    if (!duplicate && receivedSkillIndex >= 0)
+    {
+        static constexpr const char* SKILL_DISPLAY_NAMES[] = {
+            "Long Distance",
+            "High Value Cargo",
+            "Fragile Cargo",
+            "Just-in-Time Delivery",
+            "Eco Driving",
+            "ADR"
+        };
+
+        char skillBuffer[256]{};
+        std::snprintf(
+            skillBuffer,
+            sizeof(skillBuffer),
+            "[AP SKILL] Upgrade received | Skill=%s | Unlocks=%u/%u%s",
+            SKILL_DISPLAY_NAMES[receivedSkillIndex],
+            receivedSkillCount,
+            MAX_SKILL_UPGRADES_PER_CATEGORY,
+            unsupported ? " | already at maximum" : ""
+        );
+        LogMessage(unsupported ? SPF_LOG_WARN : SPF_LOG_INFO, skillBuffer);
+    }
 
     //// Show each newly received item only after its effect/cursor was persisted
     //// and item_ack was successfully sent. Retransmitted duplicates stay silent.
@@ -4318,11 +4474,325 @@ static void ProcessPendingTruckRewards()
     nextAttempt = now + std::chrono::milliseconds(750);
 }
 
+// ============================================================
+// ARCHIPELAGO - SKILL UPGRADE RECONCILIATION
+// ============================================================
+// The six objects in group 0 were observed in the skill-screen collection.
+// Their current value is at +0x10, their pending value at +0x14, and vtable
+// method +0x68 commits pending -> current (FUN_140815480).
+//
+// The five first objects are numeric skills. The sixth is ADR: its value is a
+// bitmask and one AP item unlocks the next low-order option bit.
+//
+// The desired counters are saved before item_ack. Reconciliation is therefore
+// idempotent: if ETS2 memory is changed but the process exits before the next
+// plugin save, the same target is safely applied again on the next load.
+static void ProcessPendingSkillUpgrades()
+{
+    if (!g_skillRefreshRequested.exchange(false, std::memory_order_acq_rel))
+        return;
+
+    static auto nextAttemptAt =
+        (std::chrono::steady_clock::time_point::min)();
+    const auto now = std::chrono::steady_clock::now();
+    const auto scheduleRetry = [&]()
+        {
+            nextAttemptAt = now + std::chrono::seconds(1);
+            g_skillRefreshRequested.store(true, std::memory_order_release);
+        };
+
+    if (now < nextAttemptAt)
+    {
+        g_skillRefreshRequested.store(true, std::memory_order_release);
+        return;
+    }
+
+    if (!g_gameWorldReady.load(std::memory_order_acquire) ||
+        !g_apSlotReady.load(std::memory_order_acquire))
+    {
+        scheduleRetry();
+        return;
+    }
+
+    uint32_t targetCounts[6]{};
+    uint32_t baseValues[6]{};
+    bool baseValuesInitialized = false;
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+        for (size_t i = 0; i < 6; ++i)
+        {
+            targetCounts[i] = (std::min)(g_skillUpgradeCounts[i], MAX_SKILL_UPGRADES_PER_CATEGORY);
+            baseValues[i] = g_skillBaseValues[i];
+        }
+        baseValuesInitialized = g_skillBaseValuesInitialized;
+    }
+
+    bool hasAnyReward = false;
+    for (uint32_t count : targetCounts)
+        hasAnyReward = hasAnyReward || count != 0;
+
+    if (!hasAnyReward)
+        return;
+
+    const uintptr_t gameBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (!gameBase)
+    {
+        scheduleRetry();
+        return;
+    }
+
+    // Ghidra: DAT_1430ACAA0 with image base 0x140000000.
+    constexpr uintptr_t GLOBAL_SKILL_STATE_RVA = 0x030ACAA0;
+    constexpr uintptr_t SKILL_GROUP_0_OFFSET = 0x7B8;
+    constexpr uintptr_t SKILL_OBJECTS_OFFSET = 0x10;
+    constexpr uintptr_t SKILL_OBJECT_STRIDE = 0x18;
+    constexpr uintptr_t SKILL_APPLY_VTABLE_OFFSET = 0x68;
+    constexpr uintptr_t SKILL_APPLY_FUNCTION_RVA = 0x00815480;
+    constexpr uintptr_t REFRESH_SKILL_SNAPSHOT_RVA = 0x004AF020;
+
+    const uintptr_t globalAddress = gameBase + GLOBAL_SKILL_STATE_RVA;
+    if (!IsReadableRange(globalAddress, sizeof(uintptr_t)))
+    {
+        scheduleRetry();
+        return;
+    }
+
+    const uintptr_t state = *reinterpret_cast<const uintptr_t*>(globalAddress);
+    if (!state || !IsReadableRange(state + SKILL_GROUP_0_OFFSET, sizeof(uintptr_t)))
+    {
+        scheduleRetry();
+        return;
+    }
+
+    const uintptr_t group = *reinterpret_cast<const uintptr_t*>(state + SKILL_GROUP_0_OFFSET);
+    if (!group)
+    {
+        scheduleRetry();
+        return;
+    }
+
+    // Capture the profile's initial values once, before the first AP mutation.
+    // Persist this baseline first so a crash after a skill write cannot cause
+    // the same received item to be added twice on the next launch.
+    if (!baseValuesInitialized)
+    {
+        uint32_t capturedBaseValues[6]{};
+        for (size_t skillIndex = 0; skillIndex < 6; ++skillIndex)
+        {
+            const uintptr_t object =
+                group + SKILL_OBJECTS_OFFSET + (skillIndex * SKILL_OBJECT_STRIDE);
+            if (!IsReadableRange(object, 0x18))
+            {
+                scheduleRetry();
+                return;
+            }
+            capturedBaseValues[skillIndex] =
+                *reinterpret_cast<const uint32_t*>(object + 0x10);
+        }
+
+        bool baselineSaved = true;
+        {
+            std::lock_guard<std::mutex> lock(g_progressMutex);
+            if (!g_skillBaseValuesInitialized)
+            {
+                for (size_t i = 0; i < 6; ++i)
+                    g_skillBaseValues[i] = capturedBaseValues[i];
+                g_skillBaseValuesInitialized = true;
+                baselineSaved = SavePluginStateLocked();
+                if (!baselineSaved)
+                {
+                    g_skillBaseValuesInitialized = false;
+                    for (size_t i = 0; i < 6; ++i)
+                        g_skillBaseValues[i] = 0;
+                }
+            }
+
+            for (size_t i = 0; i < 6; ++i)
+                baseValues[i] = g_skillBaseValues[i];
+            baseValuesInitialized = g_skillBaseValuesInitialized;
+        }
+
+        if (!baselineSaved || !baseValuesInitialized)
+        {
+            LogMessage(SPF_LOG_ERROR, "[AP SKILL] Could not persist initial skill baseline; retrying");
+            scheduleRetry();
+            return;
+        }
+
+        LogMessage(SPF_LOG_INFO, "[AP SKILL] Initial profile skill values captured for additive AP upgrades");
+    }
+
+    const uintptr_t expectedApplyAddress = gameBase + SKILL_APPLY_FUNCTION_RVA;
+    static constexpr const char* SKILL_DISPLAY_NAMES[] = {
+        "Long Distance",
+        "High Value Cargo",
+        "Fragile Cargo",
+        "Just-in-Time Delivery",
+        "Eco Driving",
+        "ADR"
+    };
+
+    bool changedAny = false;
+    bool retryNeeded = false;
+
+    for (size_t skillIndex = 0; skillIndex < 6; ++skillIndex)
+    {
+        const uint32_t desiredCount = targetCounts[skillIndex];
+        if (desiredCount == 0)
+            continue;
+
+        const uintptr_t object =
+            group + SKILL_OBJECTS_OFFSET + (skillIndex * SKILL_OBJECT_STRIDE);
+
+        if (!IsReadableRange(object, 0x18))
+        {
+            retryNeeded = true;
+            continue;
+        }
+
+        const uintptr_t vtable = *reinterpret_cast<const uintptr_t*>(object);
+        if (!vtable || !IsReadableRange(vtable + SKILL_APPLY_VTABLE_OFFSET, sizeof(uintptr_t)))
+        {
+            retryNeeded = true;
+            continue;
+        }
+
+        const uintptr_t applyAddress =
+            *reinterpret_cast<const uintptr_t*>(vtable + SKILL_APPLY_VTABLE_OFFSET);
+
+        // Refuse to call an unexpected vtable target. This confirms that the
+        // plugin is still looking at the function identified in the current
+        // Ghidra analysis instead of an unrelated method after a game update.
+        if (applyAddress != expectedApplyAddress || !IsExecutableAddress(applyAddress))
+        {
+            retryNeeded = true;
+            continue;
+        }
+
+        uint32_t currentValue = *reinterpret_cast<const uint32_t*>(object + 0x10);
+        uint32_t desiredValue = desiredCount;
+
+        if (skillIndex == 5)
+        {
+            // ADR is a six-option bitmask. Starting from the captured profile
+            // mask, each AP item unlocks the next still-locked option.
+            desiredValue = baseValues[skillIndex];
+            uint32_t remainingUnlocks = desiredCount;
+            for (uint32_t bit = 0; bit < 6 && remainingUnlocks > 0; ++bit)
+            {
+                const uint32_t bitMask = 1u << bit;
+                if ((desiredValue & bitMask) == 0)
+                {
+                    desiredValue |= bitMask;
+                    --remainingUnlocks;
+                }
+            }
+
+            // Preserve any additional flags already enabled in the live profile.
+            desiredValue |= currentValue;
+        }
+        else
+        {
+            // Numeric skill rewards are additive to the saved profile baseline.
+            desiredValue = (std::min)(6u, baseValues[skillIndex] + desiredCount);
+            if (static_cast<int32_t>(currentValue) >= static_cast<int32_t>(desiredValue))
+            {
+                // Never reduce an existing vanilla skill level.
+                continue;
+            }
+        }
+
+        if (currentValue == desiredValue)
+            continue;
+
+        // FUN_140815480: *(int*)(skill + 0x10) = *(int*)(skill + 0x14).
+        *reinterpret_cast<uint32_t*>(object + 0x14) = desiredValue;
+        using ApplySkillValue_t = void(__fastcall*)(void*);
+        const auto applySkillValue = reinterpret_cast<ApplySkillValue_t>(applyAddress);
+        applySkillValue(reinterpret_cast<void*>(object));
+
+        const uint32_t appliedValue = *reinterpret_cast<const uint32_t*>(object + 0x10);
+        if (appliedValue != desiredValue)
+        {
+            char warning[256]{};
+            std::snprintf(
+                warning,
+                sizeof(warning),
+                "[AP SKILL] Apply did not reach target | Skill=%s | Expected=0x%08X | Actual=0x%08X",
+                SKILL_DISPLAY_NAMES[skillIndex],
+                desiredValue,
+                appliedValue
+            );
+            LogMessage(SPF_LOG_WARN, warning);
+            retryNeeded = true;
+            continue;
+        }
+
+        changedAny = true;
+        char logBuffer[256]{};
+        if (skillIndex == 5)
+        {
+            std::snprintf(
+                logBuffer,
+                sizeof(logBuffer),
+                "[AP SKILL] ADR options updated | Unlocked=%u/6 | Mask=0x%02X",
+                desiredCount,
+                appliedValue & 0x3Fu
+            );
+        }
+        else
+        {
+            std::snprintf(
+                logBuffer,
+                sizeof(logBuffer),
+                "[AP SKILL] Skill level updated | Skill=%s | Level=%u/6",
+                SKILL_DISPLAY_NAMES[skillIndex],
+                appliedValue
+            );
+        }
+        LogMessage(SPF_LOG_INFO, logBuffer);
+    }
+
+    if (changedAny)
+    {
+        // FUN_1404AF020 refreshes the game's cached skill values from the two
+        // global skill groups. It is called by ETS2 after the vanilla Apply UI.
+        const uintptr_t refreshAddress = gameBase + REFRESH_SKILL_SNAPSHOT_RVA;
+        static constexpr unsigned char REFRESH_PROLOGUE[] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
+
+        if (IsExecutableAddress(refreshAddress) &&
+            IsReadableRange(refreshAddress, sizeof(REFRESH_PROLOGUE)) &&
+            std::memcmp(
+                reinterpret_cast<const void*>(refreshAddress),
+                REFRESH_PROLOGUE,
+                sizeof(REFRESH_PROLOGUE)
+            ) == 0)
+        {
+            using RefreshSkillSnapshot_t = void(__fastcall*)(void*);
+            const auto refreshSkillSnapshot =
+                reinterpret_cast<RefreshSkillSnapshot_t>(refreshAddress);
+            refreshSkillSnapshot(reinterpret_cast<void*>(state));
+            LogMessage(SPF_LOG_INFO, "[AP SKILL] ETS2 skill snapshot refreshed");
+        }
+        else
+        {
+            LogMessage(
+                SPF_LOG_WARN,
+                "[AP SKILL] Skill values were committed, but FUN_1404AF020 did not pass its address/prologue check"
+            );
+        }
+    }
+
+    if (retryNeeded)
+        scheduleRetry();
+}
+
 // Le framework appelle ces callbacks lorsque le monde de jeu est chargé
 // ou déchargé. Ils évitent de tenter cheat truck depuis les menus.
 static void OnGameWorldReady()
 {
     g_gameWorldReady.store(true);
+    g_skillRefreshRequested.store(true, std::memory_order_release);
     g_hasTruckPosition.store(false, std::memory_order_release);
     g_cityCacheReady = false;
     g_cities.clear();
@@ -4370,6 +4840,7 @@ static void OnUpdate()
 
     ProcessCityProximity();
     ProcessPendingTruckRewards();
+    ProcessPendingSkillUpgrades();
 }
 
 // ============================================================

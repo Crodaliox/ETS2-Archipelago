@@ -61,6 +61,19 @@ SUPPORTED_TRUCK_ITEM_NAMES = tuple(
     if name not in BRAND_ONLY_TRUCK_ITEMS
 )
 
+# One item kind per skill. Each kind is placed six times in the item pool:
+# five numeric skills gain one rank per item; ADR unlocks the next ADR flag.
+SKILL_ITEM_KIND_BY_NAME: dict[str, str] = {
+    "Skill Upgrade: Long Distance": "skill_long_distance",
+    "Skill Upgrade: High Value Cargo": "skill_high_value",
+    "Skill Upgrade: Fragile Cargo": "skill_fragile",
+    "Skill Upgrade: Just-in-Time Delivery": "skill_just_in_time",
+    "Skill Upgrade: Eco Driving": "skill_eco_driving",
+    "Skill Upgrade: ADR": "skill_adr",
+}
+
+SKILL_UPGRADES_PER_CATEGORY = 6
+
 ITEM_NAME_TO_ID: dict[str, int] = {
     "Temporary Quick Job": ITEM_ID_BASE + 1,
     "Permanent Quick Job": ITEM_ID_BASE + 2,
@@ -68,7 +81,10 @@ ITEM_NAME_TO_ID: dict[str, int] = {
 for offset, item_name in enumerate(TRUCK_ITEM_KIND_BY_NAME, start=3):
     ITEM_NAME_TO_ID[item_name] = ITEM_ID_BASE + offset
 
+# Keep Nothing's existing ID stable. New skill IDs are allocated after it.
 ITEM_NAME_TO_ID["Nothing"] = ITEM_ID_BASE + 100
+for offset, item_name in enumerate(SKILL_ITEM_KIND_BY_NAME, start=101):
+    ITEM_NAME_TO_ID[item_name] = ITEM_ID_BASE + offset
 
 
 class ETS2Item(Item):
@@ -79,6 +95,7 @@ ITEM_CLASSIFICATIONS: dict[str, ItemClassification] = {
     "Temporary Quick Job": ItemClassification.progression,
     "Permanent Quick Job": ItemClassification.progression,
     **{name: ItemClassification.progression for name in TRUCK_ITEM_KIND_BY_NAME},
+    **{name: ItemClassification.progression for name in SKILL_ITEM_KIND_BY_NAME},
     "Nothing": ItemClassification.filler,
 }
 
@@ -98,10 +115,17 @@ def create_items(world: ETS2World) -> None:
     """Create configured rewards and fill the remaining locations."""
     permanent_job_count = int(world.options.permanent_quick_job_count.value)
 
+    skill_item_names = [
+        item_name
+        for item_name in SKILL_ITEM_KIND_BY_NAME
+        for _ in range(SKILL_UPGRADES_PER_CATEGORY)
+    ]
+
     fixed_item_names = [
         "Temporary Quick Job",
         *("Permanent Quick Job" for _ in range(permanent_job_count)),
         *SUPPORTED_TRUCK_ITEM_NAMES,
+        *skill_item_names,
     ]
 
     # Count only this player's generated Locations (not every possible
@@ -114,7 +138,8 @@ def create_items(world: ETS2World) -> None:
     if missing_item_count < 0:
         raise ValueError(
             f"ETS2 has {len(fixed_item_names)} fixed items "
-            f"(including {permanent_job_count} Permanent Quick Jobs) "
+            f"(including {permanent_job_count} Permanent Quick Jobs and "
+            f"{len(skill_item_names)} skill upgrades) "
             f"but only {actual_location_count} locations. "
             "Reduce the number of Permanent Quick Jobs or add more locations."
         )

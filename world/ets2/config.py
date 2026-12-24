@@ -38,6 +38,12 @@ ITEM_KIND_BY_NAME = {
     "Truck: Volvo FH16 2012": "truck_volvo_fh16_2012",
     "Truck: Volvo FH 2021": "truck_volvo_fh_2021",
     "Truck: Volvo FH 2024": "truck_volvo_fh_2024",
+    "Skill Upgrade: Long Distance": "skill_long_distance",
+    "Skill Upgrade: High Value Cargo": "skill_high_value",
+    "Skill Upgrade: Fragile Cargo": "skill_fragile",
+    "Skill Upgrade: Just-in-Time Delivery": "skill_just_in_time",
+    "Skill Upgrade: Eco Driving": "skill_eco_driving",
+    "Skill Upgrade: ADR": "skill_adr",
 }
 
 STATE_DIRECTORY_NAME = "ETS2Archipelago"
