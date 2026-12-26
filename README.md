@@ -15,7 +15,7 @@ The integration is designed to work automatically. The SPF plugin and the Archip
 
 **DLC Compatibility:** No DLC is required. Only the base game's content is supported for now; map DLC cities and DLC trucks are not included.
 
-**Tested versions:** Euro Truck Simulator 2 **1.62** and SPF **1.2.9**.
+**Tested versions:** Euro Truck Simulator 2 **1.62**, SPF **1.2.9** and archipelago 0.6.7 & 0.6.8.
 
 ## Features
 
