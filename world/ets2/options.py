@@ -35,11 +35,11 @@ class DeliveryLocationCount(Range):
     display_name = "Number of Delivery Locations"
     range_start = 0
     range_end = 1000
-    default = 0
+    default = 2
 
 
 class DeliveryCitiesGoal(Range):
-    """Number (or random upper bound) of different cities requiring a completed delivery."""
+    """Number of target cities, each randomly selected for this seed and requiring a completed delivery."""
 
     display_name = "Delivery Cities Goal"
     range_start = 1
@@ -47,8 +47,8 @@ class DeliveryCitiesGoal(Range):
     default = 15
 
 
-class RandomizeDeliveryCitiesGoalCount(Toggle):
-    """Choose a random goal between 1 and the configured Delivery Cities Goal."""
+class RandomizeDeliveryCitiesGoal(Toggle):
+    """Randomize the target-city count from 1 to the configured maximum; target city identities are always seed-randomized."""
 
     display_name = "Randomize Delivery Cities Goal"
 
@@ -81,6 +81,6 @@ class ETS2Options(PerGameCommonOptions):
     city_discovery_radius: CityDiscoveryRadius
     delivery_location_count: DeliveryLocationCount
     delivery_cities_goal: DeliveryCitiesGoal
-    randomize_delivery_cities_goal_count: RandomizeDeliveryCitiesGoalCount
+    randomize_delivery_cities_goal: RandomizeDeliveryCitiesGoal
     delivery_city_counting: DeliveryCityCounting
     level_location_count: LevelLocationCount

@@ -220,6 +220,10 @@ static std::set<std::string> g_discoveredCities;
 // Cities in which the player has completed at least one delivery.
 // This is separate from proximity-based city discovery and is persisted per AP session.
 static std::set<std::string> g_deliveryCities;
+// Exact per-seed set of cities required by the final objective.
+// Protected by g_progressMutex and supplied by Archipelago slot data.
+static std::set<std::string> g_requiredDeliveryCities;
+static std::atomic<bool> g_deliveryCityGoalCitiesReceived{ false };
 
 // ============================================================
 // QUICK JOBS PROGRESSION STATE
@@ -389,6 +393,7 @@ static void ProcessPendingTruckRewards();
 static void ProcessPendingSkillUpgrades();
 static void QueueCityDiscoveryLocationCheck(const std::string& cityName);
 static void QueueDeliveryCityLocationCheck(const std::string& cityName);
+static size_t CountCompletedRequiredDeliveryCitiesLocked();
 static void QueueDeliveryCityLocationChecks(const SPF_JobConstants& jobConstants);
 static bool RefreshActiveJobConstantsSnapshot();
 static void OnJobConstants(const SPF_JobConstants* data, void* userData);
@@ -1770,11 +1775,13 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         g_discoveredCities = std::move(discoveredCities);
         g_deliveryCities = std::move(deliveryCities);
 
-        const uint64_t configuredDeliveryCitiesGoal =
-            g_deliveryCitiesGoal.load(std::memory_order_relaxed);
+        const size_t requiredGoalCityCount = g_requiredDeliveryCities.size();
+        const size_t completedGoalCityCount = CountCompletedRequiredDeliveryCitiesLocked();
+        const bool requiredGoalCitiesReady =
+            g_deliveryCityGoalCitiesReceived.load(std::memory_order_acquire);
         g_deliveryCityGoalCompletionPending.store(
-            configuredDeliveryCitiesGoal > 0 &&
-            g_deliveryCities.size() >= configuredDeliveryCitiesGoal,
+            requiredGoalCitiesReady && requiredGoalCityCount > 0 &&
+            completedGoalCityCount >= requiredGoalCityCount,
             std::memory_order_release
         );
 
@@ -2161,28 +2168,27 @@ static void QueueDeliveryCityLocationCheck(const std::string& cityName)
     if (cityIndex < 0)
         return;
 
-    // Must match delivery_city_location_name() in cities.py / locations.py.
-    const std::string locationName =
-        std::string("Delivery City: ") + canonicalCity;
-    const std::string eventId =
-        "ets2-delivery-city-" + std::to_string(cityIndex);
+    // Every supported city keeps its own visible reward Location, even when
+    // it is not one of the randomly selected final-goal target cities.
+    const std::string locationName = std::string("Delivery City: ") + canonicalCity;
+    const std::string eventId = "ets2-delivery-city-" + std::to_string(cityIndex);
     const std::string jsonLine =
         "{\"type\":\"location_check\","
         "\"event_id\":\"" + eventId + "\","
         "\"location_name\":\"" + locationName + "\"}\n";
 
-    bool alreadyCounted = false;
+    bool alreadyCheckedLocally = false;
+    bool isRequiredGoalCity = false;
+    bool goalCitiesReady = false;
     bool saved = true;
-    size_t completedCityCount = 0;
+    size_t completedGoalCityCount = 0;
+    size_t requiredGoalCityCount = 0;
     {
-        // Same lock order as SavePluginStateLocked(): progress, then location.
         std::lock_guard<std::mutex> progressLock(g_progressMutex);
         const auto inserted = g_deliveryCities.insert(canonicalCity);
-        if (!inserted.second)
-        {
-            alreadyCounted = true;
-        }
-        else
+        alreadyCheckedLocally = !inserted.second;
+
+        if (inserted.second)
         {
             {
                 std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
@@ -2195,10 +2201,20 @@ static void QueueDeliveryCityLocationCheck(const std::string& cityName)
             }
             saved = SavePluginStateLocked();
         }
-        completedCityCount = g_deliveryCities.size();
+
+        goalCitiesReady = g_deliveryCityGoalCitiesReceived.load(std::memory_order_acquire);
+        requiredGoalCityCount = g_requiredDeliveryCities.size();
+        isRequiredGoalCity = g_requiredDeliveryCities.find(canonicalCity) != g_requiredDeliveryCities.end();
+        completedGoalCityCount = CountCompletedRequiredDeliveryCitiesLocked();
+
+        if (goalCitiesReady && requiredGoalCityCount > 0 &&
+            completedGoalCityCount >= requiredGoalCityCount)
+        {
+            g_deliveryCityGoalCompletionPending.store(true, std::memory_order_release);
+        }
     }
 
-    if (alreadyCounted)
+    if (alreadyCheckedLocally)
     {
         char buffer[256]{};
         std::snprintf(
@@ -2211,30 +2227,41 @@ static void QueueDeliveryCityLocationCheck(const std::string& cityName)
         return;
     }
 
-    const uint64_t goal = g_deliveryCitiesGoal.load(std::memory_order_relaxed);
-    char buffer[384]{};
-    std::snprintf(
-        buffer,
-        sizeof(buffer),
-        "[AP DELIVERY CITY] First completed delivery in city | City=%s | Progress=%llu/%llu | Location=%s",
-        canonicalCity,
-        static_cast<unsigned long long>(completedCityCount),
-        static_cast<unsigned long long>(goal),
-        locationName.c_str()
-    );
+    char buffer[512]{};
+    if (goalCitiesReady)
+    {
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP DELIVERY CITY] First completed delivery in city | City=%s | FinalGoalTarget=%s | GoalProgress=%llu/%llu | RewardLocation=%s",
+            canonicalCity,
+            isRequiredGoalCity ? "YES" : "NO",
+            static_cast<unsigned long long>(completedGoalCityCount),
+            static_cast<unsigned long long>(requiredGoalCityCount),
+            locationName.c_str()
+        );
+    }
+    else
+    {
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP DELIVERY CITY] First completed delivery in city | City=%s | Goal target list not received yet | RewardLocation=%s",
+            canonicalCity,
+            locationName.c_str()
+        );
+    }
     LogMessage(SPF_LOG_INFO, buffer);
 
     if (!saved)
-    {
-        LogMessage(SPF_LOG_ERROR,
-            "[AP DELIVERY CITY] Could not persist delivery-city check");
-    }
+        LogMessage(SPF_LOG_ERROR, "[AP DELIVERY CITY] Could not persist delivery-city check");
 
-    if (goal > 0 && completedCityCount >= goal)
+    if (goalCitiesReady && requiredGoalCityCount > 0 &&
+        completedGoalCityCount >= requiredGoalCityCount)
     {
         g_deliveryCityGoalCompletionPending.store(true, std::memory_order_release);
         LogMessage(SPF_LOG_INFO,
-            "[AP GOAL] Delivery-city target reached; goal completion queued for the Archipelago client");
+            "[AP GOAL] All required delivery cities completed; goal completion queued for the Archipelago client");
     }
 }
 
@@ -2626,6 +2653,117 @@ static std::string GetJsonStringField(
     return {};
 }
 
+static bool GetJsonStringArrayField(
+    const std::string& json,
+    const char* field,
+    std::vector<std::string>& values
+)
+{
+    const std::string key = std::string("\"") + field + "\"";
+    const size_t keyPosition = json.find(key);
+    if (keyPosition == std::string::npos)
+        return false;
+
+    const size_t colonPosition = json.find(':', keyPosition + key.length());
+    if (colonPosition == std::string::npos)
+        return false;
+
+    size_t position = colonPosition + 1;
+    while (position < json.size() &&
+        std::isspace(static_cast<unsigned char>(json[position])))
+        ++position;
+
+    if (position >= json.size() || json[position] != '[')
+        return false;
+    ++position;
+
+    std::vector<std::string> parsed;
+    while (position < json.size())
+    {
+        while (position < json.size() &&
+            std::isspace(static_cast<unsigned char>(json[position])))
+            ++position;
+
+        if (position >= json.size())
+            return false;
+        if (json[position] == ']')
+        {
+            values = std::move(parsed);
+            return true;
+        }
+        if (json[position] != '"')
+            return false;
+        ++position;
+
+        std::string value;
+        bool closed = false;
+        while (position < json.size())
+        {
+            const char ch = json[position++];
+            if (ch == '"')
+            {
+                closed = true;
+                break;
+            }
+            if (ch == '\\')
+            {
+                if (position >= json.size())
+                    return false;
+                const char escaped = json[position++];
+                switch (escaped)
+                {
+                case '"': value.push_back('"'); break;
+                case '\\': value.push_back('\\'); break;
+                case '/': value.push_back('/'); break;
+                case 'b': value.push_back('\b'); break;
+                case 'f': value.push_back('\f'); break;
+                case 'n': value.push_back('\n'); break;
+                case 'r': value.push_back('\r'); break;
+                case 't': value.push_back('\t'); break;
+                default: return false; // City names do not need \u escapes (UTF-8 is sent directly).
+                }
+            }
+            else
+            {
+                value.push_back(ch);
+            }
+        }
+        if (!closed)
+            return false;
+        parsed.push_back(std::move(value));
+
+        while (position < json.size() &&
+            std::isspace(static_cast<unsigned char>(json[position])))
+            ++position;
+        if (position >= json.size())
+            return false;
+        if (json[position] == ',')
+        {
+            ++position;
+            continue;
+        }
+        if (json[position] == ']')
+        {
+            values = std::move(parsed);
+            return true;
+        }
+        return false;
+    }
+
+    return false;
+}
+
+static size_t CountCompletedRequiredDeliveryCitiesLocked()
+{
+    size_t completed = 0;
+    for (const auto& requiredCity : g_requiredDeliveryCities)
+    {
+        if (g_deliveryCities.find(requiredCity) != g_deliveryCities.end())
+            ++completed;
+    }
+    return completed;
+}
+
 static bool GetJsonUInt64Field(
     const std::string& json,
     const char* field,
@@ -2785,7 +2923,6 @@ static void ApplyDeliveryCitiesGoalFromMessage(const std::string& message)
     if (!GetJsonUInt64Field(message, "delivery_cities_goal", rawGoal))
         return;
 
-    // The currently published World city list contains base-game cities only.
     if (rawGoal < 1 || rawGoal > BASE_GAME_CITY_COUNT ||
         rawGoal > MAX_DELIVERY_CITIES_GOAL)
     {
@@ -2795,16 +2932,19 @@ static void ApplyDeliveryCitiesGoalFromMessage(const std::string& message)
     }
 
     const uint64_t previous = g_deliveryCitiesGoal.exchange(rawGoal);
-    const bool firstConfiguration =
-        !g_deliveryCitiesGoalReceived.exchange(true);
+    const bool firstConfiguration = !g_deliveryCitiesGoalReceived.exchange(true);
 
-    size_t completedCityCount = 0;
+    bool goalAlreadyComplete = false;
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
-        completedCityCount = g_deliveryCities.size();
+        const size_t requiredCount = g_requiredDeliveryCities.size();
+        const size_t completedCount = CountCompletedRequiredDeliveryCitiesLocked();
+        goalAlreadyComplete =
+            g_deliveryCityGoalCitiesReceived.load(std::memory_order_acquire) &&
+            requiredCount == rawGoal && requiredCount > 0 &&
+            completedCount >= requiredCount;
     }
-    if (completedCityCount >= rawGoal)
-        g_deliveryCityGoalCompletionPending.store(true, std::memory_order_release);
+    g_deliveryCityGoalCompletionPending.store(goalAlreadyComplete, std::memory_order_release);
 
     if (firstConfiguration || previous != rawGoal)
     {
@@ -2812,11 +2952,95 @@ static void ApplyDeliveryCitiesGoalFromMessage(const std::string& message)
         std::snprintf(
             buffer,
             sizeof(buffer),
-            "[AP GOAL CONFIG] Delivery-city goal received: %llu different cities%s",
+            "[AP GOAL CONFIG] Required number of specific delivery cities: %llu%s",
             static_cast<unsigned long long>(rawGoal),
             previous != rawGoal ? " (updated)" : ""
         );
         LogMessage(SPF_LOG_INFO, buffer);
+    }
+}
+
+static void ApplyDeliveryCitiesGoalCitiesFromMessage(const std::string& message)
+{
+    std::vector<std::string> rawCities;
+    if (!GetJsonStringArrayField(message, "delivery_cities_goal_cities", rawCities))
+        return;
+
+    // Invalidate the previous slot's target list before validating this update.
+    // If the new list is malformed, the plugin must not keep counting against
+    // stale target cities from the previous connection/session.
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+        g_requiredDeliveryCities.clear();
+        g_deliveryCityGoalCitiesReceived.store(false, std::memory_order_release);
+    }
+    g_deliveryCityGoalCompletionPending.store(false, std::memory_order_release);
+
+    if (rawCities.empty() && GetJsonStringField(message, "session_id").empty())
+        return; // The bridge may handshake before the Archipelago slot connects.
+
+    std::set<std::string> requiredCities;
+    for (const auto& rawCity : rawCities)
+    {
+        const char* canonical = GetCanonicalBaseGameCity(rawCity);
+        if (!canonical)
+        {
+            LogMessage(SPF_LOG_ERROR,
+                "[AP GOAL CONFIG] Rejected target city list: a city is not supported by this ETS2 World");
+            return;
+        }
+        requiredCities.insert(canonical);
+    }
+
+    const uint64_t configuredGoal = g_deliveryCitiesGoal.load(std::memory_order_relaxed);
+    if (requiredCities.empty() || requiredCities.size() != configuredGoal)
+    {
+        char buffer[256]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP GOAL CONFIG] Rejected target city list: received=%llu | expected=%llu",
+            static_cast<unsigned long long>(requiredCities.size()),
+            static_cast<unsigned long long>(configuredGoal)
+        );
+        LogMessage(SPF_LOG_ERROR, buffer);
+        return;
+    }
+
+    size_t completedCount = 0;
+    size_t targetCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+        g_requiredDeliveryCities = std::move(requiredCities);
+        g_deliveryCityGoalCitiesReceived.store(true, std::memory_order_release);
+        targetCount = g_requiredDeliveryCities.size();
+        completedCount = CountCompletedRequiredDeliveryCitiesLocked();
+    }
+
+    const bool complete = targetCount > 0 && completedCount >= targetCount;
+    g_deliveryCityGoalCompletionPending.store(complete, std::memory_order_release);
+
+    std::ostringstream cityList;
+    bool first = true;
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+        for (const auto& city : g_requiredDeliveryCities)
+        {
+            if (!first)
+                cityList << ", ";
+            cityList << city;
+            first = false;
+        }
+    }
+
+    std::string logLine = "[AP GOAL CONFIG] Required target cities (" +
+        std::to_string(targetCount) + "): " + cityList.str();
+    LogMessage(SPF_LOG_INFO, logLine.c_str());
+
+    if (complete)
+    {
+        LogMessage(SPF_LOG_INFO,
+            "[AP GOAL] Persisted progress already satisfies every selected target city");
     }
 }
 
@@ -3296,10 +3520,15 @@ static bool HandleReceivedItem(
                 if (canonical)
                     g_deliveryCities.insert(canonical);
 
-                const uint64_t configuredGoal =
-                    g_deliveryCitiesGoal.load(std::memory_order_relaxed);
-                if (configuredGoal > 0 && g_deliveryCities.size() >= configuredGoal)
+                const size_t requiredCount = g_requiredDeliveryCities.size();
+                const size_t completedRequiredCount = CountCompletedRequiredDeliveryCitiesLocked();
+                const bool requiredCitiesReady =
+                    g_deliveryCityGoalCitiesReceived.load(std::memory_order_acquire);
+                if (requiredCitiesReady && requiredCount > 0 &&
+                    completedRequiredCount >= requiredCount)
+                {
                     g_deliveryCityGoalCompletionPending.store(true, std::memory_order_release);
+                }
 
                 unsupported = true;
                 suppressNotification = true;
@@ -3733,6 +3962,7 @@ static void ArchipelagoBridgeWorker()
                     ApplyDeliveryLocationCountFromMessage(line);
                     ApplyLevelLocationCountFromMessage(line);
                     ApplyDeliveryCitiesGoalFromMessage(line);
+                    ApplyDeliveryCitiesGoalCitiesFromMessage(line);
                     ApplyDeliveryCityCountingFromMessage(line);
                     ApplyPlayerNameFromMessage(line);
 
@@ -3801,6 +4031,7 @@ static void ArchipelagoBridgeWorker()
                     ApplyDeliveryLocationCountFromMessage(line);
                     ApplyLevelLocationCountFromMessage(line);
                     ApplyDeliveryCitiesGoalFromMessage(line);
+                    ApplyDeliveryCitiesGoalCitiesFromMessage(line);
                     ApplyDeliveryCityCountingFromMessage(line);
                     ApplyPlayerNameFromMessage(line);
                     const std::string settingsSessionId = GetJsonStringField(line, "session_id");

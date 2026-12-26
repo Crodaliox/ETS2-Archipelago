@@ -71,6 +71,7 @@ DELIVERY_CITY_GOAL_LOCATION_NAMES = [
     for city_name in BASE_GAME_CITIES
 ]
 DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID: dict[int, int] = {}
+DELIVERY_CITY_NAME_BY_REWARD_ID: dict[int, str] = {}
 
 for index, (reward_name, goal_name) in enumerate(zip(
     DELIVERY_CITY_LOCATION_NAMES,
@@ -81,6 +82,7 @@ for index, (reward_name, goal_name) in enumerate(zip(
     LOCATION_NAME_TO_ID[reward_name] = reward_id
     LOCATION_NAME_TO_ID[goal_name] = goal_id
     DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID[reward_id] = goal_id
+    DELIVERY_CITY_NAME_BY_REWARD_ID[reward_id] = BASE_GAME_CITIES[index]
 
 # Fail early if future ranges are changed in a way that creates an ID collision.
 if len(set(LOCATION_NAME_TO_ID.values())) != len(LOCATION_NAME_TO_ID):
@@ -135,9 +137,11 @@ def create_locations(world) -> None:
         )
 
     # Paired internal Location: the bridge checks it automatically whenever
-    # the matching Delivery City reward Location is checked. Its locked token
-    # preserves the independent final-goal counter without consuming the
-    # normal reward slot above.
+    # the matching visible Delivery City reward Location is checked, but only
+    # target cities award the progression token required by the final goal.
+    # Non-target companion Locations are locked to Nothing and never need to
+    # be checked by the bridge.
+    required_goal_cities = set(getattr(world, "delivery_cities_goal_cities", ()))
     for city_name in BASE_GAME_CITIES:
         location_name = delivery_city_goal_location_name(city_name)
         location = ETS2Location(
@@ -147,7 +151,12 @@ def create_locations(world) -> None:
             career_region,
         )
         career_region.locations.append(location)
-        location.place_locked_item(world.create_item("Delivery City Completed"))
+        goal_item_name = (
+            "Delivery City Completed"
+            if city_name in required_goal_cities
+            else "Nothing"
+        )
+        location.place_locked_item(world.create_item(goal_item_name))
 
     level_count = max(0, min(
         MAX_LEVEL_LOCATIONS,

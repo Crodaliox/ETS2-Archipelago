@@ -31,6 +31,7 @@ from CommonClient import (
 from NetUtils import ClientStatus, NetworkItem
 
 from .bridge import LocalBridge
+from .cities import BASE_GAME_CITIES, DELIVERY_CITY_GOAL_LOCATION_PREFIX
 from .config import (
     GAME_NAME,
     ITEM_KIND_BY_NAME,
@@ -82,26 +83,118 @@ class DurableStateStore:
 
 class ETS2CommandProcessor(ClientCommandProcessor):
     def _cmd_bridge(self) -> bool:
-        """Show the Archipelago server and local SPF bridge status."""
+        """Show the two connection states."""
         ctx: ETS2Context = self.ctx
-        bridge = ctx.bridge
-
         ap_state = "CONNECTED" if ctx.is_archipelago_connected else "NOT CONNECTED"
-        bridge_state = "CONNECTED" if bridge.connected.is_set() else "WAITING FOR SPF PLUGIN"
+        bridge_state = "CONNECTED" if ctx.bridge.connected.is_set() else "NOT CONNECTED"
 
-        self.output("========== ETS2 ARCHIPELAGO ==========")
-        self.output(f"Archipelago server: {ap_state}")
-        self.output(f"SPF bridge: {bridge_state}")
-        self.output(f"Bridge address: {bridge.host}:{bridge.port}")
+        self.output(f"Archipelago: {ap_state}")
+        self.output(f"ETS2 / SPF bridge: {bridge_state}")
+        self.output(f"Bridge address: {ctx.bridge.host}:{ctx.bridge.port}")
+        return True
 
-        if not bridge.connected.is_set():
-            self.output("")
-            self.output("To connect ETS2:")
-            self.output("1. Launch ETS2 with SPF Framework.")
-            self.output("2. Make sure the ETS2Archipelago plugin is enabled.")
-            self.output("3. The plugin will connect automatically to the local bridge.")
+    def _cmd_goal(self) -> bool:
+        """Show progress and every mandatory city selected for this seed's final goal."""
+        ctx: ETS2Context = self.ctx
 
-        self.output("======================================")
+        if not ctx.session_state or not ctx.session_id:
+            self.output("Final goal: unavailable. Connect to your Archipelago slot first.")
+            return True
+
+        try:
+            id_to_name = ctx.location_names[GAME_NAME]
+        except (KeyError, AssertionError, AttributeError):
+            self.output("Final goal: ETS2 location data is not loaded yet.")
+            return True
+
+        # The paired internal Goal Locations are checked only for this seed's
+        # selected target cities. Use them (rather than the visible reward
+        # Locations) to report actual final-goal progress.
+        goal_city_location_ids: dict[str, int] = {}
+        for raw_location_id, raw_location_name in id_to_name.items():
+            location_name = str(raw_location_name)
+            if not location_name.startswith(DELIVERY_CITY_GOAL_LOCATION_PREFIX):
+                continue
+            city_name = location_name[len(DELIVERY_CITY_GOAL_LOCATION_PREFIX):].strip()
+            if city_name in BASE_GAME_CITIES:
+                try:
+                    goal_city_location_ids[city_name] = int(raw_location_id)
+                except (TypeError, ValueError):
+                    continue
+
+        if not goal_city_location_ids:
+            self.output("Final goal: no Delivery City Goal locations were found in the ETS2 datapackage.")
+            return True
+
+        # Combine server-confirmed checks, locally queued checks and checks
+        # persisted while disconnected. This makes /goal useful immediately,
+        # including before pending checks have been acknowledged by the server.
+        checked_ids: set[int] = set()
+        for attribute_name in ("checked_locations", "locations_checked"):
+            values = getattr(ctx, attribute_name, set())
+            try:
+                checked_ids.update(int(value) for value in values)
+            except (TypeError, ValueError):
+                pass
+
+        pending_ids = ctx.session_state.get("pending_location_ids", [])
+        try:
+            checked_ids.update(int(value) for value in pending_ids)
+        except (TypeError, ValueError):
+            pass
+
+        # The final goal is not "any N cities": it is the exact seed-selected
+        # set supplied by World.fill_slot_data(). Deliveries in other cities
+        # still check their normal reward Locations, but never count here.
+        required_city_set = set(ctx.delivery_cities_goal_cities)
+        required_cities = [
+            city for city in BASE_GAME_CITIES
+            if city in required_city_set
+        ]
+        target = max(1, int(ctx.delivery_cities_goal))
+        if len(required_cities) != target:
+            self.output(
+                "Final goal: the target-city list is missing or inconsistent. "
+                "Regenerate the seed with the updated ETS2 World and reconnect."
+            )
+            return True
+
+        completed_cities = [
+            city for city in required_cities
+            if city in goal_city_location_ids and goal_city_location_ids[city] in checked_ids
+        ]
+        remaining_cities = [
+            city for city in required_cities
+            if city not in completed_cities
+        ]
+
+        completed_count = len(completed_cities)
+        still_needed = len(remaining_cities)
+        counting_modes = {
+            0: "Destination city only",
+            1: "Source and destination cities",
+            2: "Source city only",
+        }
+        counting_mode = counting_modes.get(
+            int(ctx.delivery_city_counting), "Unknown"
+        )
+
+        self.output("========== ETS2 FINAL GOAL ==========")
+        self.output(f"Progress: {min(completed_count, target)}/{target} different cities")
+        self.output(f"Counting mode: {counting_mode}")
+
+        if still_needed == 0:
+            self.output("Final goal: COMPLETED")
+            self.output("=====================================")
+            return True
+
+        self.output(f"Mandatory cities still to complete: {still_needed}")
+        self.output("Required cities:")
+        for city in required_cities:
+            status = "COMPLETED" if city in completed_cities else "REQUIRED"
+            self.output(f"  [{status}] {city}")
+        self.output("You must complete at least one delivery in EVERY required city listed above.")
+        self.output("=====================================")
         return True
 
     def _cmd_ets2state(self) -> bool:
@@ -131,13 +224,17 @@ class ETS2Context(CommonContext):
         self.city_discovery_radius = 1000
         self.delivery_location_count = 2
         self.level_location_count = 36
+
         # Final delivery-city goal settings.
         self.delivery_cities_goal = 15
         self.delivery_city_counting = 0
         self.delivery_cities_goal_randomized = False
+        self.delivery_cities_goal_cities: list[str] = []
+
         self._item_queue: asyncio.Queue[tuple[str, int, NetworkItem]] = asyncio.Queue()
         self._item_buffer: dict[tuple[str, int], NetworkItem] = {}
         self._item_worker_task: asyncio.Task[None] | None = None
+        self._slot_status_monitor_task: asyncio.Task[None] | None = None
 
     @property
     def is_archipelago_connected(self) -> bool:
@@ -189,14 +286,19 @@ class ETS2Context(CommonContext):
                 except (TypeError, ValueError):
                     logger.warning(
                         "[ETS2 CONFIG] Invalid slot option %s; using default %s",
-                        key, default
+                        key,
+                        default,
                     )
                     return default
 
                 if not minimum <= value <= maximum:
                     logger.warning(
                         "[ETS2 CONFIG] Slot option %s=%s is outside [%s, %s]; using default %s",
-                        key, value, minimum, maximum, default
+                        key,
+                        value,
+                        minimum,
+                        maximum,
+                        default,
                     )
                     return default
 
@@ -221,19 +323,40 @@ class ETS2Context(CommonContext):
                 "delivery_city_counting", 0, 0, 2
             )
 
-            raw_randomized = slot_data.get(
-                "delivery_cities_goal_randomized", False
-            )
+            raw_randomized = slot_data.get("delivery_cities_goal_randomized", False)
             if isinstance(raw_randomized, bool):
                 self.delivery_cities_goal_randomized = raw_randomized
             elif isinstance(raw_randomized, (int, float)):
                 self.delivery_cities_goal_randomized = raw_randomized != 0
             elif isinstance(raw_randomized, str):
                 self.delivery_cities_goal_randomized = (
-                        raw_randomized.strip().lower() in ("true", "1", "yes")
+                    raw_randomized.strip().lower() in ("true", "1", "yes")
                 )
             else:
                 self.delivery_cities_goal_randomized = False
+
+            raw_goal_cities = slot_data.get("delivery_cities_goal_cities", [])
+            if isinstance(raw_goal_cities, list):
+                selected_cities = []
+                seen_cities = set()
+                for raw_city in raw_goal_cities:
+                    if not isinstance(raw_city, str):
+                        continue
+                    city = raw_city.strip()
+                    if city in BASE_GAME_CITIES and city not in seen_cities:
+                        selected_cities.append(city)
+                        seen_cities.add(city)
+                self.delivery_cities_goal_cities = selected_cities
+            else:
+                self.delivery_cities_goal_cities = []
+
+            if len(self.delivery_cities_goal_cities) != self.delivery_cities_goal:
+                logger.error(
+                    "[ETS2 GOAL] Slot data has %s target cities, but the resolved goal is %s. "
+                    "The seed must be regenerated with the updated ETS2 World.",
+                    len(self.delivery_cities_goal_cities),
+                    self.delivery_cities_goal,
+                )
 
             counting_modes = {
                 0: "destination only",
@@ -243,34 +366,41 @@ class ETS2Context(CommonContext):
 
             logger.info(
                 "[ETS2 CONFIG] City discovery radius: %s m",
-                self.city_discovery_radius
+                self.city_discovery_radius,
             )
             logger.info(
                 "[ETS2 CONFIG] Delivery locations: %s",
-                self.delivery_location_count
+                self.delivery_location_count,
             )
             logger.info(
                 "[ETS2 CONFIG] Level locations: %s",
-                self.level_location_count
+                self.level_location_count,
             )
             logger.info(
                 "[ETS2 GOAL] Required delivery cities: %s",
-                self.delivery_cities_goal
+                self.delivery_cities_goal,
             )
             logger.info(
                 "[ETS2 GOAL] Counting mode: %s (value=%s)",
                 counting_modes[self.delivery_city_counting],
-                self.delivery_city_counting
+                self.delivery_city_counting,
             )
             logger.info(
-                "[ETS2 GOAL] Randomized for this seed: %s",
-                self.delivery_cities_goal_randomized
+                "[ETS2 GOAL] Randomized goal size: %s",
+                self.delivery_cities_goal_randomized,
+            )
+            logger.info(
+                "[ETS2 GOAL] Required target cities: %s",
+                ", ".join(self.delivery_cities_goal_cities) or "NOT AVAILABLE",
             )
 
             plain_identity, self.session_id = self._make_session_identity()
             self.session_key = plain_identity
             self.session_state = self.state_store.get_session(plain_identity)
             self.finished_game = bool(self.session_state.get("goal_complete", False))
+
+            # Explicitly announce that the Archipelago slot/session is ready.
+            logger.info("[AP SESSION] Connected to Archipelago slot")
 
             # Restore locally detected checks before flushing them. This is what
             # lets a check survive an Archipelago disconnect or client restart.
@@ -284,7 +414,7 @@ class ETS2Context(CommonContext):
             # This is scheduled after the session identity has been initialized.
             self._schedule(
                 self.bridge.send_settings(),
-                "send ETS2 slot settings"
+                "send ETS2 slot settings",
             )
 
             if self.finished_game:
@@ -301,10 +431,13 @@ class ETS2Context(CommonContext):
             else:
                 logger.warning("[ETS2 BRIDGE] SPF bridge: WAITING FOR PLUGIN")
                 logger.info("Launch ETS2 with SPF Framework and enable ETS2Archipelago.")
-                logger.info("Bridge address: %s:%s", self.bridge.host, self.bridge.port)
+                logger.info(
+                    "Bridge address: %s:%s",
+                    self.bridge.host,
+                    self.bridge.port,
+                )
             logger.info("============================================================")
             logger.info("")
-
 
         elif cmd == "ReceivedItems":
             self._queue_received_items(args)
@@ -314,6 +447,28 @@ class ETS2Context(CommonContext):
 
         # CommonClient itself handles RoomInfo, Connected, ReceivedItems,
         # RoomUpdate, server reconnects, and item-list resynchronization.
+
+    async def _monitor_archipelago_slot_connection(self) -> None:
+        """Push slot-connected/disconnected transitions to the SPF plugin."""
+        previous_state = self.is_archipelago_connected
+
+        while not self.exit_event.is_set():
+            await asyncio.sleep(0.5)
+            current_state = self.is_archipelago_connected
+
+            if previous_state and not current_state:
+                logger.warning(
+                    "[AP SESSION] Archipelago slot disconnected; updating SPF bridge state"
+                )
+                try:
+                    await self.bridge.send_settings()
+                except (ConnectionError, OSError):
+                    # If the local bridge is also down, the next welcome message
+                    # will carry the current connection state when it reconnects.
+                    pass
+
+            # A new Connected packet already sends settings from on_package().
+            previous_state = current_state
 
     def _schedule(self, coroutine, task_name: str) -> None:
         task = asyncio.create_task(coroutine, name=task_name)
@@ -593,6 +748,10 @@ async def _main(argv: list[str] | None = None) -> None:
 
     await context.bridge.start()
     context._item_worker_task = asyncio.create_task(context._item_worker(), name="ETS2 received item worker")
+    context._slot_status_monitor_task = asyncio.create_task(
+        context._monitor_archipelago_slot_connection(),
+        name="ETS2 Archipelago slot status monitor",
+    )
 
     logger.info("ETS2 Archipelago client started")
     logger.info("Waiting for SPF plugin on %s:%s", context.bridge.host, context.bridge.port)
@@ -606,8 +765,15 @@ async def _main(argv: list[str] | None = None) -> None:
         if gui_enabled:
             context.run_gui()
         context.run_cli()
+
         await context.exit_event.wait()
     finally:
+        if context._slot_status_monitor_task is not None:
+            context._slot_status_monitor_task.cancel()
+            try:
+                await context._slot_status_monitor_task
+            except asyncio.CancelledError:
+                pass
         await context.bridge.stop()
         await context.shutdown()
 

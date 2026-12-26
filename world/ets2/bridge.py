@@ -11,8 +11,13 @@ import json
 import logging
 from typing import Any, TYPE_CHECKING
 
+from CommonClient import logger as ap_console_logger
+
 from .config import BRIDGE_HOST, BRIDGE_PORT, BRIDGE_PROTOCOL_VERSION
-from .locations import DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID
+from .locations import (
+    DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID,
+    DELIVERY_CITY_NAME_BY_REWARD_ID,
+)
 
 if TYPE_CHECKING:
     from .client import ETS2Context
@@ -21,7 +26,7 @@ logger = logging.getLogger("ETS2Bridge")
 MAX_MESSAGE_BYTES = 64 * 1024
 
 
-def _delivery_city_goal_settings(context: "ETS2Context") -> dict[str, int | bool]:
+def _delivery_city_goal_settings(context: "ETS2Context") -> dict[str, Any]:
     """Return the resolved per-seed delivery-city goal settings for SPF."""
     try:
         goal = int(getattr(context, "delivery_cities_goal", 15))
@@ -44,6 +49,9 @@ def _delivery_city_goal_settings(context: "ETS2Context") -> dict[str, int | bool
         "delivery_cities_goal_randomized": bool(
             getattr(context, "delivery_cities_goal_randomized", False)
         ),
+        "delivery_cities_goal_cities": list(
+            getattr(context, "delivery_cities_goal_cities", [])
+        ),
     }
 
 
@@ -60,6 +68,10 @@ def _log_delivery_city_goal(context: "ETS2Context") -> None:
         settings["delivery_cities_goal"],
         modes[settings["delivery_city_counting"]],
         randomized,
+    )
+    logger.info(
+        "[ETS2 GOAL] Mandatory target cities: %s",
+        ", ".join(settings["delivery_cities_goal_cities"]) or "NOT AVAILABLE",
     )
 
 
@@ -198,16 +210,22 @@ class LocalBridge:
                 writer.close()
                 return
 
+            slot_connected = self.context.is_archipelago_connected
+            goal_settings = _delivery_city_goal_settings(self.context)
+            if not slot_connected:
+                # Never reuse target cities from a previous Archipelago slot.
+                goal_settings["delivery_cities_goal_cities"] = []
+
             await self._send({
                 "type": "welcome",
                 "protocol": BRIDGE_PROTOCOL_VERSION,
                 "game": self.context.game,
-                "archipelago_connected": self.context.is_archipelago_connected,
-                "session_id": self.context.session_id,
+                "archipelago_connected": slot_connected,
+                "session_id": self.context.session_id if slot_connected else None,
                 "city_discovery_radius": int(self.context.city_discovery_radius),
                 "delivery_location_count": int(self.context.delivery_location_count),
                 "level_location_count": int(self.context.level_location_count),
-                **_delivery_city_goal_settings(self.context),
+                **goal_settings,
                 "player_name": self.context.player_name,
             }, writer)
             self.connected.set()
@@ -228,6 +246,33 @@ class LocalBridge:
             logger.warning("Ignoring SPF message before successful bridge handshake")
             return
 
+        if kind == "log":
+            # Display exactly one SPF status in the Archipelago console:
+            # the local bridge is connected, but the Archipelago slot is not
+            # connected yet. All other SPF log messages are intentionally hidden.
+            log_message = message.get("message", "")
+            expected_message = (
+                "[AP SESSION] Local bridge connected; waiting for an Archipelago slot"
+            )
+            if log_message != expected_message:
+                return
+
+            # Keep the original warning severity, but replace the technical SPF
+            # message with a clearer user-facing status.
+            raw_level = message.get("level", "warning")
+            level = raw_level.strip().lower() if isinstance(raw_level, str) else "warning"
+            display_message = (
+                "[SPF] Local bridge from the SPF ETS2 plugin to Archipelago is "
+                "connected. Waiting for an Archipelago slot."
+            )
+            if level in ("warning", "warn"):
+                ap_console_logger.warning(display_message)
+            elif level in ("error", "critical"):
+                ap_console_logger.error(display_message)
+            else:
+                ap_console_logger.info(display_message)
+            return
+
         if kind == "item_ack":
             index = message.get("index")
             session_id = message.get("session_id")
@@ -245,12 +290,16 @@ class LocalBridge:
             try:
                 accepted, location_id = await self.context.queue_location_check(message)
 
-                # Each visible Delivery City reward check is paired with an
-                # internal event Location carrying "Delivery City Completed".
-                # This lets the city Location award a normal randomized item
-                # while the hidden companion keeps the final-goal counter.
+                # Every Delivery City reward Location is checked and awards its
+                # normal item, regardless of the final-goal target set.
+                # Only a city selected for this seed also checks its internal
+                # companion Location and awards the Delivery City Completed token.
+                goal_city = DELIVERY_CITY_NAME_BY_REWARD_ID.get(location_id)
+                required_goal_cities = set(
+                    self.context.delivery_cities_goal_cities
+                )
                 goal_location_id = DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID.get(location_id)
-                if goal_location_id is not None:
+                if goal_location_id is not None and goal_city in required_goal_cities:
                     goal_accepted, _ = await self.context.queue_location_check({
                         "location_id": goal_location_id
                     })
@@ -291,13 +340,20 @@ class LocalBridge:
         """Push current slot settings to an already-connected SPF plugin."""
         if not self.connected.is_set() or self.writer is None:
             return
+        slot_connected = self.context.is_archipelago_connected
+        goal_settings = _delivery_city_goal_settings(self.context)
+        if not slot_connected:
+            # Clear the per-seed target city list until a slot is connected again.
+            goal_settings["delivery_cities_goal_cities"] = []
+
         await self._send({
             "type": "settings",
-            "session_id": self.context.session_id,
+            "archipelago_connected": slot_connected,
+            "session_id": self.context.session_id if slot_connected else None,
             "city_discovery_radius": int(self.context.city_discovery_radius),
             "delivery_location_count": int(self.context.delivery_location_count),
             "level_location_count": int(self.context.level_location_count),
-            **_delivery_city_goal_settings(self.context),
+            **goal_settings,
             "player_name": self.context.player_name,
         })
         _log_delivery_city_goal(self.context)
