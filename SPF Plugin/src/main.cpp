@@ -171,6 +171,7 @@ struct PendingUiNotification
 // only from DrawNotificationPump, i.e. on the SPF UI thread.
 static SPF_Notification_Handle g_bridgeDisconnectedWarningHandle = nullptr;
 static SPF_Notification_Handle g_slotDisconnectedWarningHandle = nullptr;
+static SPF_Notification_Handle g_archipelagoServerDisconnectedWarningHandle = nullptr;
 
 // ============================================================
 // CITY DISCOVERY - REAL-TIME PROXIMITY
@@ -185,6 +186,10 @@ static SPF_Notification_Handle g_slotDisconnectedWarningHandle = nullptr;
 static std::atomic<double> g_cityDiscoveryRadiusMeters{ 1000.0 };
 static std::atomic<bool> g_cityDiscoveryRadiusReceived{ false };
 static std::atomic<bool> g_apSlotReady{ false };
+// Distinguish the initial "waiting for a slot" state from a real server
+// disconnection after a successful Archipelago slot connection.
+static std::atomic<bool> g_apSlotEverConnected{ false };
+static std::atomic<bool> g_apServerDisconnectedAfterConnection{ false };
 static constexpr double MIN_CITY_DISCOVERY_RADIUS_METERS = 100.0;
 static constexpr double MAX_CITY_DISCOVERY_RADIUS_METERS = 5000.0;
 
@@ -3985,6 +3990,8 @@ static void ArchipelagoBridgeWorker()
                         }
                         else
                         {
+                            g_apSlotEverConnected.store(true, std::memory_order_release);
+                            g_apServerDisconnectedAfterConnection.store(false, std::memory_order_release);
                             const bool wasReady = g_apSlotReady.exchange(true);
                             if (!wasReady)
                             {
@@ -3998,9 +4005,15 @@ static void ArchipelagoBridgeWorker()
                     else
                     {
                         const bool wasReady = g_apSlotReady.exchange(false);
+                        const bool hadConnectedSlot =
+                            g_apSlotEverConnected.load(std::memory_order_acquire);
+                        if (hadConnectedSlot)
+                        {
+                            g_apServerDisconnectedAfterConnection.store(true, std::memory_order_release);
+                        }
                         QueueBridgeLog(
                             SPF_LOG_WARN,
-                            wasReady
+                            (wasReady || hadConnectedSlot)
                             ? "[AP SESSION] Archipelago slot disconnected"
                             : "[AP SESSION] Local bridge connected; waiting for an Archipelago slot"
                         );
@@ -4039,6 +4052,8 @@ static void ArchipelagoBridgeWorker()
                     {
                         if (LoadPluginStateForSession(settingsSessionId))
                         {
+                            g_apSlotEverConnected.store(true, std::memory_order_release);
+                            g_apServerDisconnectedAfterConnection.store(false, std::memory_order_release);
                             const bool wasReady = g_apSlotReady.exchange(true);
                             if (!wasReady)
                             {
@@ -4060,7 +4075,13 @@ static void ArchipelagoBridgeWorker()
                     else
                     {
                         const bool wasReady = g_apSlotReady.exchange(false);
-                        if (wasReady)
+                        const bool hadConnectedSlot =
+                            g_apSlotEverConnected.load(std::memory_order_acquire);
+                        if (hadConnectedSlot)
+                        {
+                            g_apServerDisconnectedAfterConnection.store(true, std::memory_order_release);
+                        }
+                        if (wasReady || hadConnectedSlot)
                         {
                             QueueBridgeLog(
                                 SPF_LOG_WARN,
@@ -5806,15 +5827,21 @@ static void UpdateConnectionStateWarnings(SPF_UI_API* ui)
     const bool slotConnected =
         g_apSlotReady.load(std::memory_order_acquire);
     const bool fullyConnected = bridgeConnected && slotConnected;
+    const bool serverWasDisconnected =
+        g_apServerDisconnectedAfterConnection.load(std::memory_order_acquire);
 
     // Emit one short success notification only when the complete connection
     // transitions from unavailable to ready. It is intentionally not persistent.
     static bool wasFullyConnected = false;
 
-    // State 1 has priority: without the local bridge there is no usable
-    // connection to the Archipelago Python client, regardless of slot state.
+    // State 1: the local Python bridge is unavailable.
+    // State 2: the bridge is available, but no slot has connected yet.
+    // State 3: a previously connected Archipelago server was disconnected.
     const bool shouldShowBridgeWarning = !bridgeConnected;
-    const bool shouldShowSlotWarning = bridgeConnected && !slotConnected;
+    const bool shouldShowSlotWarning =
+        bridgeConnected && !slotConnected && !serverWasDisconnected;
+    const bool shouldShowServerDisconnectedWarning =
+        bridgeConnected && !slotConnected && serverWasDisconnected;
 
     // Hide warnings whose conditions have been resolved.
     if (!shouldShowBridgeWarning && g_bridgeDisconnectedWarningHandle)
@@ -5830,7 +5857,15 @@ static void UpdateConnectionStateWarnings(SPF_UI_API* ui)
         ui->UI_HideNotification(g_slotDisconnectedWarningHandle);
         g_slotDisconnectedWarningHandle = nullptr;
         LogMessage(SPF_LOG_INFO,
-            "[AP UI] Hidden slot-disconnected warning; Archipelago slot is connected or bridge is offline");
+            "[AP UI] Hidden initial slot-waiting warning; Archipelago slot connected or state changed");
+    }
+
+    if (!shouldShowServerDisconnectedWarning && g_archipelagoServerDisconnectedWarningHandle)
+    {
+        ui->UI_HideNotification(g_archipelagoServerDisconnectedWarningHandle);
+        g_archipelagoServerDisconnectedWarningHandle = nullptr;
+        LogMessage(SPF_LOG_INFO,
+            "[AP UI] Hidden Archipelago server-disconnected warning; server connection restored or bridge offline");
     }
 
     // Show one permanent warning for each unresolved state. Duration 0.0f
@@ -5893,6 +5928,35 @@ static void UpdateConnectionStateWarnings(SPF_UI_API* ui)
         }
     }
 
+
+    if (shouldShowServerDisconnectedWarning && !g_archipelagoServerDisconnectedWarningHandle)
+    {
+        static constexpr const char* MESSAGE =
+            "Connection to the Archipelago server was lost. Reconnect the Archipelago client to your server.";
+
+        SPF_Notification_Params params{};
+        params.type = SPF_NOTIFICATION_WARNING;
+        params.message = MESSAGE;
+        params.mode = SPF_NOTIF_MODE_STACK;
+        params.duration = 0.0f;
+        params.r = 0.0f;
+        params.g = 0.0f;
+        params.b = 0.0f;
+        params.a = 0.0f;
+        params.custom_icon = nullptr;
+
+        g_archipelagoServerDisconnectedWarningHandle = ui->UI_ShowNotification(&params);
+        if (g_archipelagoServerDisconnectedWarningHandle)
+        {
+            LogMessage(SPF_LOG_WARN,
+                "[AP UI] Showing persistent warning: Archipelago server connection was lost");
+        }
+        else
+        {
+            LogMessage(SPF_LOG_ERROR,
+                "[AP UI] Could not create persistent Archipelago server-disconnected warning");
+        }
+    }
 
     if (fullyConnected && !wasFullyConnected)
     {
