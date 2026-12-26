@@ -429,7 +429,3 @@ Planned features and improvements include:
 - [Archipelago](https://archipelago.gg/) – For the MultiWorld randomizer framework.
 - [SPF](https://github.com/TrackAndTruckDevs/SPF-Framework) – For providing the framework and APIs used to interact with Euro Truck Simulator 2.
 - [SCS Software](https://www.scssoft.com/) – For developing Euro Truck Simulator 2.
-
-## License
-
-See the [LICENSE](LICENSE) file for licensing information.
