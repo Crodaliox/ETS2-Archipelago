@@ -411,15 +411,18 @@ Compatibility has been tested with:
 - **SPF:** 1.2.9
 - **DLC:** Base game only. No DLC required.
 
-Further development will focus on:
+### Future Development
 
-- Improving plugin stability and reliability.
-- Expanding progression and item functionality.
-- Refining game event detection and synchronization.
-- Improving save persistence and recovery.
-- Completing and polishing the APWorld integration.
+Planned features and improvements include:
 
-Feedback, bug reports, and contributions are welcome!
+- **DeathLink:** Add DeathLink support triggered when the player is towed.
+- **Truck Dealership Integration:** Allow truck purchases at dealerships to trigger Archipelago checks and item exchanges.
+- **Trailer Dealership Integration:** Allow trailer purchases at dealerships to trigger Archipelago checks and item exchanges.
+- **DLC Support:** Add cities and trucks from Euro Truck Simulator 2 map and vehicle DLCs.
+
+### Long-Term Plans
+
+- **American Truck Simulator:** Explore the possibility of porting the project to American Truck Simulator (ATS) in the distant future.
 
 ## Acknowledgements
 
