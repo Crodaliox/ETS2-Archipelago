@@ -5311,6 +5311,9 @@ static void ProcessPendingTruckRewards()
     static auto nextAttempt = (std::chrono::steady_clock::time_point::min)();
     static bool cheatEnableRequested = false;
     static bool apiWarningLogged = false;
+    // Non-empty after "cheat truck" has been accepted. Keep the reward queued
+    // until the subsequent profile save command is also accepted.
+    static std::string truckCommandDispatchedFor;
 
     const auto now = std::chrono::steady_clock::now();
 
@@ -5325,20 +5328,28 @@ static void ProcessPendingTruckRewards()
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
 
-        // Un snapshot initial doit exister. Une mission active bloque la commande.
+        // An initial gameplay snapshot must exist. Never run truck commands
+        // while a delivery/job is active.
         if (!g_jobStateInitialized || g_previousOnJob || g_pendingTruckRewards.empty())
+        {
+            if (g_pendingTruckRewards.empty())
+                truckCommandDispatchedFor.clear();
             return;
+        }
 
         truckId = g_pendingTruckRewards.front();
     }
 
+    // If the pending head changed (for example after a slot/session switch),
+    // discard the previous dispatch stage and start with the new reward.
+    if (!truckCommandDispatchedFor.empty() && truckCommandDispatchedFor != truckId)
+        truckCommandDispatchedFor.clear();
+
     const SPF_GameConsole_API* console =
         g_coreAPI ? g_coreAPI->console : nullptr;
 
-    if (!console ||
-        !console->GCon_IsCheatsEnabled ||
-        !console->GCon_EnableCheats ||
-        !console->GCon_ExecuteCommandEx)
+    if (!console || !console->GCon_ExecuteCommandEx ||
+        (!console->GCon_IsCheatsEnabled || !console->GCon_EnableCheats))
     {
         if (!apiWarningLogged)
         {
@@ -5355,57 +5366,102 @@ static void ProcessPendingTruckRewards()
 
     apiWarningLogged = false;
 
-    // La commande "cheat truck" nécessite g_developer > 0.
-    // On demande l'activation une seule fois, puis on attend que le jeu
-    // ait traité la commande avant d'envoyer la récompense camion.
-    if (!console->GCon_IsCheatsEnabled())
+    // Stage 1: apply the truck reward. Enabling developer cheats is needed
+    // only for this command, not for the regular save command in stage 2.
+    if (truckCommandDispatchedFor != truckId)
     {
-        if (!cheatEnableRequested)
+        // The command "cheat truck" requires g_developer > 0.
+        if (!console->GCon_IsCheatsEnabled())
         {
-            console->GCon_EnableCheats();
-            cheatEnableRequested = true;
+            if (!cheatEnableRequested)
+            {
+                console->GCon_EnableCheats();
+                cheatEnableRequested = true;
 
-            LogMessage(
-                SPF_LOG_INFO,
-                "[AP TRUCK] Developer cheats requested; waiting before dispatching truck reward"
-            );
+                LogMessage(
+                    SPF_LOG_INFO,
+                    "[AP TRUCK] Developer cheats requested; waiting before dispatching truck reward"
+                );
+            }
+
+            nextAttempt = now + std::chrono::seconds(1);
+            return;
         }
 
-        nextAttempt = now + std::chrono::seconds(1);
+        cheatEnableRequested = false;
+
+        const std::string command = "cheat truck " + truckId;
+        char errorBuffer[512]{};
+
+        const int accepted = console->GCon_ExecuteCommandEx(
+            command.c_str(),
+            errorBuffer,
+            static_cast<int>(sizeof(errorBuffer))
+        );
+
+        if (!accepted)
+        {
+            char logBuffer[768];
+            std::snprintf(
+                logBuffer,
+                sizeof(logBuffer),
+                "[AP TRUCK] Command rejected; reward kept in queue | Command=%s | Reason=%s",
+                command.c_str(),
+                errorBuffer[0] ? errorBuffer : "No rejection reason supplied"
+            );
+
+            LogMessage(SPF_LOG_WARN, logBuffer);
+            nextAttempt = now + std::chrono::seconds(5);
+            return;
+        }
+
+        // Do not remove the reward yet. The cheat command may have changed the
+        // active truck/profile state, so explicitly save the game before ACKing
+        // completion in the plugin's durable queue.
+        truckCommandDispatchedFor = truckId;
+        nextAttempt = now + std::chrono::seconds(2);
+
+        char logBuffer[384];
+        std::snprintf(
+            logBuffer,
+            sizeof(logBuffer),
+            "[AP TRUCK] Truck command accepted; profile save scheduled | Truck=%s",
+            truckId.c_str()
+        );
+        LogMessage(SPF_LOG_INFO, logBuffer);
         return;
     }
 
-    cheatEnableRequested = false;
-
-    const std::string command = "cheat truck " + truckId;
-    char errorBuffer[512]{};
-
-    const int accepted = console->GCon_ExecuteCommandEx(
-        command.c_str(),
-        errorBuffer,
-        static_cast<int>(sizeof(errorBuffer))
+    // Stage 2: force an ETS2 profile save after the truck command has had time
+    // to execute. The queue remains durable until this command is accepted.
+    char saveErrorBuffer[512]{};
+    const int saveAccepted = console->GCon_ExecuteCommandEx(
+        "save",
+        saveErrorBuffer,
+        static_cast<int>(sizeof(saveErrorBuffer))
     );
 
-    if (!accepted)
+    if (!saveAccepted)
     {
         char logBuffer[768];
         std::snprintf(
             logBuffer,
             sizeof(logBuffer),
-            "[AP TRUCK] Command rejected; reward kept in queue | Command=%s | Reason=%s",
-            command.c_str(),
-            errorBuffer[0] ? errorBuffer : "No rejection reason supplied"
+            "[AP TRUCK] Profile save command rejected; truck reward remains queued | Truck=%s | Reason=%s",
+            truckId.c_str(),
+            saveErrorBuffer[0] ? saveErrorBuffer : "No rejection reason supplied"
         );
-
         LogMessage(SPF_LOG_WARN, logBuffer);
         nextAttempt = now + std::chrono::seconds(5);
         return;
     }
 
-    // La commande a été acceptée/distribuée par l'API SPF.
-    // Retirer la récompense seulement après ce retour positif.
+    // Both commands were accepted. Remove the reward and persist the updated
+    // queue. If the plugin-state write fails, put it back and retry the save;
+    // never silently forget a truck reward.
     size_t remaining = 0;
     bool removed = false;
+    bool pluginStateSaved = false;
 
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
@@ -5417,30 +5473,40 @@ static void ProcessPendingTruckRewards()
             removed = true;
             remaining = g_pendingTruckRewards.size();
 
-            if (!SavePluginStateLocked())
+            pluginStateSaved = SavePluginStateLocked();
+            if (!pluginStateSaved)
             {
-                LogMessage(
-                    SPF_LOG_ERROR,
-                    "[AP TRUCK] Command accepted but queue state could not be saved; a repeated reward is possible after restart"
-                );
+                g_pendingTruckRewards.push_front(truckId);
+                remaining = g_pendingTruckRewards.size();
             }
         }
     }
 
+    if (!pluginStateSaved)
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP TRUCK] ETS2 save command accepted, but plugin queue could not be saved; reward remains queued"
+        );
+        nextAttempt = now + std::chrono::seconds(5);
+        return;
+    }
+
     if (removed)
     {
-        char logBuffer[384];
+        char logBuffer[448];
         std::snprintf(
             logBuffer,
             sizeof(logBuffer),
-            "[AP TRUCK] Truck command accepted | Truck=%s | PendingRemaining=%llu",
+            "[AP TRUCK] Truck reward applied and profile save accepted | Truck=%s | PendingRemaining=%llu",
             truckId.c_str(),
             static_cast<unsigned long long>(remaining)
         );
         LogMessage(SPF_LOG_INFO, logBuffer);
     }
 
-    // Éviter d'envoyer plusieurs récompenses dans la même frame.
+    truckCommandDispatchedFor.clear();
+    // Avoid dispatching multiple rewards in the same frame.
     nextAttempt = now + std::chrono::milliseconds(750);
 }
 
