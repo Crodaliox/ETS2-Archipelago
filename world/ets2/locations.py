@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from BaseClasses import Location
 
-from .cities import BASE_GAME_CITIES, city_location_name
+from .cities import (
+    BASE_GAME_CITIES,
+    city_location_name,
+    delivery_city_location_name,
+    delivery_city_goal_location_name,
+)
 from .config import GAME_NAME
 from .regions import ORIGIN_REGION_NAME
 
@@ -30,15 +35,14 @@ LOCATION_NAME_TO_ID: dict[str, int] = {
     for delivery_number, name in enumerate(DELIVERY_LOCATION_NAMES, start=1)
 }
 
-# Keep the already-published city IDs unchanged.
+# Keep the already-published city discovery IDs unchanged.
 CITY_LOCATION_ID_OFFSET = 0x100
 for index, city_name in enumerate(BASE_GAME_CITIES):
     LOCATION_NAME_TO_ID[city_location_name(city_name)] = (
         LOCATION_ID_BASE + CITY_LOCATION_ID_OFFSET + index
     )
 
-# New level Locations use a separate ID range, leaving both delivery and city
-# IDs unchanged. IDs are stable regardless of the configured Location count.
+# New level Locations use a separate ID range, leaving delivery and city IDs unchanged.
 MAX_LEVEL_LOCATIONS = 150
 LEVEL_LOCATION_ID_OFFSET = 0x1000
 LEVEL_LOCATION_NAMES = [
@@ -50,6 +54,34 @@ for level, location_name in enumerate(LEVEL_LOCATION_NAMES, start=1):
         LOCATION_ID_BASE + LEVEL_LOCATION_ID_OFFSET + level
     )
 
+# One independent, stable check per base-game city, triggered by the first
+# completed delivery whose source/destination matches that city.
+DELIVERY_CITY_LOCATION_ID_OFFSET = 0x2000
+DELIVERY_CITY_LOCATION_NAMES = [
+    delivery_city_location_name(city_name)
+    for city_name in BASE_GAME_CITIES
+]
+
+# A second, internal Location carries the progression token used by the final
+# goal. The visible Delivery City Location remains free to receive a normal
+# randomized Archipelago item from the item pool.
+DELIVERY_CITY_GOAL_LOCATION_ID_OFFSET = 0x3000
+DELIVERY_CITY_GOAL_LOCATION_NAMES = [
+    delivery_city_goal_location_name(city_name)
+    for city_name in BASE_GAME_CITIES
+]
+DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID: dict[int, int] = {}
+
+for index, (reward_name, goal_name) in enumerate(zip(
+    DELIVERY_CITY_LOCATION_NAMES,
+    DELIVERY_CITY_GOAL_LOCATION_NAMES,
+)):
+    reward_id = LOCATION_ID_BASE + DELIVERY_CITY_LOCATION_ID_OFFSET + index
+    goal_id = LOCATION_ID_BASE + DELIVERY_CITY_GOAL_LOCATION_ID_OFFSET + index
+    LOCATION_NAME_TO_ID[reward_name] = reward_id
+    LOCATION_NAME_TO_ID[goal_name] = goal_id
+    DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID[reward_id] = goal_id
+
 # Fail early if future ranges are changed in a way that creates an ID collision.
 if len(set(LOCATION_NAME_TO_ID.values())) != len(LOCATION_NAME_TO_ID):
     raise RuntimeError("ETS2 Location ID ranges overlap")
@@ -60,7 +92,7 @@ class ETS2Location(Location):
 
 
 def create_locations(world) -> None:
-    """Add configured delivery and level checks, plus all base-game city checks."""
+    """Add configured delivery and level checks, plus city checks."""
     career_region = world.get_region(ORIGIN_REGION_NAME)
 
     delivery_count = max(0, min(
@@ -77,7 +109,7 @@ def create_locations(world) -> None:
             )
         )
 
-    # City Locations are always created.
+    # City discovery Locations remain independent from delivery-city Locations.
     for city_name in BASE_GAME_CITIES:
         location_name = city_location_name(city_name)
         career_region.locations.append(
@@ -88,6 +120,34 @@ def create_locations(world) -> None:
                 career_region,
             )
         )
+
+    # Visible reward Location: it is left empty so normal Archipelago items
+    # (trucks, skills, jobs, or filler) can be placed here by the item fill.
+    for city_name in BASE_GAME_CITIES:
+        location_name = delivery_city_location_name(city_name)
+        career_region.locations.append(
+            ETS2Location(
+                world.player,
+                location_name,
+                LOCATION_NAME_TO_ID[location_name],
+                career_region,
+            )
+        )
+
+    # Paired internal Location: the bridge checks it automatically whenever
+    # the matching Delivery City reward Location is checked. Its locked token
+    # preserves the independent final-goal counter without consuming the
+    # normal reward slot above.
+    for city_name in BASE_GAME_CITIES:
+        location_name = delivery_city_goal_location_name(city_name)
+        location = ETS2Location(
+            world.player,
+            location_name,
+            LOCATION_NAME_TO_ID[location_name],
+            career_region,
+        )
+        career_region.locations.append(location)
+        location.place_locked_item(world.create_item("Delivery City Completed"))
 
     level_count = max(0, min(
         MAX_LEVEL_LOCATIONS,

@@ -131,6 +131,10 @@ class ETS2Context(CommonContext):
         self.city_discovery_radius = 1000
         self.delivery_location_count = 2
         self.level_location_count = 36
+        # Final delivery-city goal settings.
+        self.delivery_cities_goal = 15
+        self.delivery_city_counting = 0
+        self.delivery_cities_goal_randomized = False
         self._item_queue: asyncio.Queue[tuple[str, int, NetworkItem]] = asyncio.Queue()
         self._item_buffer: dict[tuple[str, int], NetworkItem] = {}
         self._item_worker_task: asyncio.Task[None] | None = None
@@ -176,38 +180,92 @@ class ETS2Context(CommonContext):
         """Called by CommonClient after its built-in packet processing."""
         if cmd == "Connected":
             slot_data = args.get("slot_data", {})
-            if isinstance(slot_data, dict):
-                raw_radius = slot_data.get("city_discovery_radius", 1000)
-                try:
-                    radius = int(raw_radius)
-                except (TypeError, ValueError):
-                    radius = 1000
-                self.city_discovery_radius = min(5000, max(100, radius))
+            if not isinstance(slot_data, dict):
+                slot_data = {}
 
-                raw_delivery_count = slot_data.get("delivery_location_count", 2)
+            def read_slot_int(key: str, default: int, minimum: int, maximum: int) -> int:
                 try:
-                    delivery_count = int(raw_delivery_count)
+                    value = int(slot_data.get(key, default))
                 except (TypeError, ValueError):
-                    delivery_count = 2
-                self.delivery_location_count = min(1000, max(0, delivery_count))
+                    logger.warning(
+                        "[ETS2 CONFIG] Invalid slot option %s; using default %s",
+                        key, default
+                    )
+                    return default
 
-                raw_level_count = slot_data.get("level_location_count", 36)
-                try:
-                    level_count = int(raw_level_count)
-                except (TypeError, ValueError):
-                    level_count = 36
-                self.level_location_count = min(150, max(0, level_count))
+                if not minimum <= value <= maximum:
+                    logger.warning(
+                        "[ETS2 CONFIG] Slot option %s=%s is outside [%s, %s]; using default %s",
+                        key, value, minimum, maximum, default
+                    )
+                    return default
+
+                return value
+
+            # Existing slot settings.
+            self.city_discovery_radius = read_slot_int(
+                "city_discovery_radius", 1000, 100, 5000
+            )
+            self.delivery_location_count = read_slot_int(
+                "delivery_location_count", 2, 0, 1000
+            )
+            self.level_location_count = read_slot_int(
+                "level_location_count", 36, 0, 150
+            )
+
+            # Final delivery-city goal settings.
+            self.delivery_cities_goal = read_slot_int(
+                "delivery_cities_goal", 15, 1, 1000
+            )
+            self.delivery_city_counting = read_slot_int(
+                "delivery_city_counting", 0, 0, 2
+            )
+
+            raw_randomized = slot_data.get(
+                "delivery_cities_goal_randomized", False
+            )
+            if isinstance(raw_randomized, bool):
+                self.delivery_cities_goal_randomized = raw_randomized
+            elif isinstance(raw_randomized, (int, float)):
+                self.delivery_cities_goal_randomized = raw_randomized != 0
+            elif isinstance(raw_randomized, str):
+                self.delivery_cities_goal_randomized = (
+                        raw_randomized.strip().lower() in ("true", "1", "yes")
+                )
             else:
-                self.city_discovery_radius = 1000
-                self.delivery_location_count = 2
-                self.level_location_count = 36
+                self.delivery_cities_goal_randomized = False
 
-            logger.info("ETS2 city discovery radius from slot YAML: %s m", self.city_discovery_radius)
-            logger.info("ETS2 delivery Location count from slot YAML: %s", self.delivery_location_count)
-            logger.info("ETS2 level Location count from slot YAML: %s", self.level_location_count)
-            # Le plugin SPF a pu effectuer son handshake avant la connexion au slot.
-            # Lui transmettre donc les options dès réception du paquet Connected.
-            self._schedule(self.bridge.send_settings(), "send ETS2 slot settings")
+            counting_modes = {
+                0: "destination only",
+                1: "source + destination",
+                2: "source only",
+            }
+
+            logger.info(
+                "[ETS2 CONFIG] City discovery radius: %s m",
+                self.city_discovery_radius
+            )
+            logger.info(
+                "[ETS2 CONFIG] Delivery locations: %s",
+                self.delivery_location_count
+            )
+            logger.info(
+                "[ETS2 CONFIG] Level locations: %s",
+                self.level_location_count
+            )
+            logger.info(
+                "[ETS2 GOAL] Required delivery cities: %s",
+                self.delivery_cities_goal
+            )
+            logger.info(
+                "[ETS2 GOAL] Counting mode: %s (value=%s)",
+                counting_modes[self.delivery_city_counting],
+                self.delivery_city_counting
+            )
+            logger.info(
+                "[ETS2 GOAL] Randomized for this seed: %s",
+                self.delivery_cities_goal_randomized
+            )
 
             plain_identity, self.session_id = self._make_session_identity()
             self.session_key = plain_identity
@@ -221,6 +279,13 @@ class ETS2Context(CommonContext):
             )
             self._remove_server_confirmed_pending(args.get("checked_locations", []))
             self._schedule(self._flush_pending_locations(), "flush ETS2 pending locations")
+
+            # Send the resolved Archipelago slot settings to the SPF plugin.
+            # This is scheduled after the session identity has been initialized.
+            self._schedule(
+                self.bridge.send_settings(),
+                "send ETS2 slot settings"
+            )
 
             if self.finished_game:
                 self._schedule(self._send_goal_status(), "restore ETS2 goal status")
@@ -239,6 +304,7 @@ class ETS2Context(CommonContext):
                 logger.info("Bridge address: %s:%s", self.bridge.host, self.bridge.port)
             logger.info("============================================================")
             logger.info("")
+
 
         elif cmd == "ReceivedItems":
             self._queue_received_items(args)

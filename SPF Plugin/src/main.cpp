@@ -123,7 +123,13 @@ static SPF_Logger_Handle* g_loggerHandle = nullptr;
 static SPF_Telemetry_Handle* g_telemetryHandle = nullptr;
 
 static SPF_Telemetry_Callback_Handle* g_jobDataCallback = nullptr;
+static SPF_Telemetry_Callback_Handle* g_jobConstantsCallback = nullptr;
 static SPF_Telemetry_Callback_Handle* g_gameplayCallback = nullptr;
+
+// Snapshot the active job's source/destination before the delivery event clears job data.
+static std::mutex g_jobConstantsMutex;
+static SPF_JobConstants g_activeJobConstants{};
+static bool g_activeJobConstantsValid = false;
 
 static QuickJobsRowUpdate_t o_QuickJobsRowUpdate = nullptr;
 static SPF_Hook_Handle* g_quickJobsRowHook = nullptr;
@@ -206,6 +212,10 @@ static std::chrono::steady_clock::time_point g_lastCityRangeLog{};
 // Protégé par g_progressMutex et sauvegardé dans le fichier de session.
 static std::set<std::string> g_discoveredCities;
 
+// Cities in which the player has completed at least one delivery.
+// This is separate from proximity-based city discovery and is persisted per AP session.
+static std::set<std::string> g_deliveryCities;
+
 // ============================================================
 // QUICK JOBS PROGRESSION STATE
 // ============================================================
@@ -264,6 +274,17 @@ static std::atomic<uint64_t> g_levelLocationCount{
 };
 
 static std::atomic<bool> g_levelLocationCountReceived{ false };
+
+// Final delivery-city goal and city-selection mode received from Archipelago slot data.
+// 0 = destination only, 1 = source and destination, 2 = source only.
+static constexpr uint64_t DEFAULT_DELIVERY_CITIES_GOAL = 15;
+static constexpr uint64_t MAX_DELIVERY_CITIES_GOAL = 1000;
+static std::atomic<uint64_t> g_deliveryCitiesGoal{ DEFAULT_DELIVERY_CITIES_GOAL };
+static std::atomic<uint64_t> g_deliveryCityCountingMode{ 0 };
+static std::atomic<bool> g_deliveryCitiesGoalReceived{ false };
+static std::atomic<bool> g_deliveryCityCountingReceived{ false };
+static std::atomic<bool> g_deliveryCityGoalCompletionPending{ false };
+static constexpr const char* DELIVERY_CITY_GOAL_EVENT_ID = "ets2-delivery-cities-goal";
 
 // Highest level for which a Location check has been queued in this AP session.
 // Protected by g_progressMutex and persisted in the session state file.
@@ -349,6 +370,10 @@ static bool HandleReceivedItem(const std::string& message, SOCKET socketHandle);
 static void ProcessPendingTruckRewards();
 static void ProcessPendingSkillUpgrades();
 static void QueueCityDiscoveryLocationCheck(const std::string& cityName);
+static void QueueDeliveryCityLocationCheck(const std::string& cityName);
+static void QueueDeliveryCityLocationChecks(const SPF_JobConstants& jobConstants);
+static bool RefreshActiveJobConstantsSnapshot();
+static void OnJobConstants(const SPF_JobConstants* data, void* userData);
 static void ProcessCityProximity();
 static void OnTruckData(const SPF_TruckData* truckData, void* userData);
 static bool RefreshCityCache();
@@ -1402,7 +1427,7 @@ static bool SavePluginStateLocked()
 
     std::ostringstream output;
 
-    output << "version=5\n";
+    output << "version=6\n";
     output << "session_id=" << g_activeSessionId << "\n";
     output << "next_item_index=" << g_nextItemIndex << "\n";
     output << "permanent_quick_jobs=" << g_permanentQuickJobs << "\n";
@@ -1420,6 +1445,9 @@ static bool SavePluginStateLocked()
     // après un redémarrage du jeu ou du plugin.
     for (const auto& cityName : g_discoveredCities)
         output << "discovered_city=" << cityName << "\n";
+
+    for (const auto& cityName : g_deliveryCities)
+        output << "delivery_city=" << cityName << "\n";
 
     // Les récompenses camion sont protégées par g_progressMutex,
     // déjà verrouillé par SavePluginStateLocked().
@@ -1465,6 +1493,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     uint64_t runtimeDeliveryCounter = 0;
     uint64_t runtimeHighestLevelCheckQueued = 0;
     std::set<std::string> runtimeDiscoveredCities;
+    std::set<std::string> runtimeDeliveryCities;
 
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
@@ -1476,6 +1505,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         runtimeDeliveryCounter = g_deliveryCheckCounter;
         runtimeHighestLevelCheckQueued = g_highestLevelCheckQueued;
         runtimeDiscoveredCities = g_discoveredCities;
+        runtimeDeliveryCities = g_deliveryCities;
     }
 
     uint64_t nextItemIndex = 0;
@@ -1490,6 +1520,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     std::deque<std::string> pendingTruckRewards;
     std::deque<PendingLocationCheck> pendingChecks;
     std::set<std::string> discoveredCities;
+    std::set<std::string> deliveryCities;
 
     const auto statePath = GetPluginStatePath(sessionId);
     std::error_code existsError;
@@ -1508,6 +1539,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         deliveryCounter = runtimeDeliveryCounter;
         highestLevelCheckQueued = runtimeHighestLevelCheckQueued;
         discoveredCities = runtimeDiscoveredCities;
+        deliveryCities = runtimeDeliveryCities;
 
         std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
         pendingChecks = g_pendingLocationChecks;
@@ -1573,6 +1605,11 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
                     if (const char* canonical = GetCanonicalBaseGameCity(value))
                         discoveredCities.insert(canonical);
                 }
+                else if (key == "delivery_city")
+                {
+                    if (const char* canonical = GetCanonicalBaseGameCity(value))
+                        deliveryCities.insert(canonical);
+                }
                 else if (key == "pending_truck")
                 {
                     // Ne charger que des identifiants explicitement autorisés.
@@ -1633,6 +1670,10 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
                 g_discoveredCities.begin(),
                 g_discoveredCities.end()
             );
+            deliveryCities.insert(
+                g_deliveryCities.begin(),
+                g_deliveryCities.end()
+            );
             highestLevelCheckQueued = (std::max)(
                 highestLevelCheckQueued,
                 g_highestLevelCheckQueued
@@ -1654,6 +1695,15 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         g_skillRefreshRequested.store(true, std::memory_order_release);
         g_pendingTruckRewards = std::move(pendingTruckRewards);
         g_discoveredCities = std::move(discoveredCities);
+        g_deliveryCities = std::move(deliveryCities);
+
+        const uint64_t configuredDeliveryCitiesGoal =
+            g_deliveryCitiesGoal.load(std::memory_order_relaxed);
+        g_deliveryCityGoalCompletionPending.store(
+            configuredDeliveryCitiesGoal > 0 &&
+            g_deliveryCities.size() >= configuredDeliveryCitiesGoal,
+            std::memory_order_release
+        );
 
         std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
 
@@ -2014,6 +2064,185 @@ static void QueueCityDiscoveryLocationCheck(const std::string& cityName)
     }
 }
 
+// ============================================================
+// DELIVERY CITY GOAL - FIRST COMPLETED DELIVERY PER CITY
+// ============================================================
+
+static void QueueDeliveryCityLocationCheck(const std::string& cityName)
+{
+    const char* canonicalCity = GetCanonicalBaseGameCity(cityName);
+    if (!canonicalCity)
+    {
+        char buffer[320]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[DELIVERY CITY] Ignored unsupported/non-base-game city: %s",
+            cityName.c_str()
+        );
+        LogMessage(SPF_LOG_WARN, buffer);
+        return;
+    }
+
+    const int cityIndex = FindBaseGameCityIndex(canonicalCity);
+    if (cityIndex < 0)
+        return;
+
+    // Must match delivery_city_location_name() in cities.py / locations.py.
+    const std::string locationName =
+        std::string("Delivery City: ") + canonicalCity;
+    const std::string eventId =
+        "ets2-delivery-city-" + std::to_string(cityIndex);
+    const std::string jsonLine =
+        "{\"type\":\"location_check\","
+        "\"event_id\":\"" + eventId + "\","
+        "\"location_name\":\"" + locationName + "\"}\n";
+
+    bool alreadyCounted = false;
+    bool saved = true;
+    size_t completedCityCount = 0;
+    {
+        // Same lock order as SavePluginStateLocked(): progress, then location.
+        std::lock_guard<std::mutex> progressLock(g_progressMutex);
+        const auto inserted = g_deliveryCities.insert(canonicalCity);
+        if (!inserted.second)
+        {
+            alreadyCounted = true;
+        }
+        else
+        {
+            {
+                std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
+                g_pendingLocationChecks.push_back({
+                    eventId,
+                    locationName,
+                    jsonLine,
+                    std::chrono::steady_clock::now()
+                    });
+            }
+            saved = SavePluginStateLocked();
+        }
+        completedCityCount = g_deliveryCities.size();
+    }
+
+    if (alreadyCounted)
+    {
+        char buffer[256]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[DELIVERY CITY] Duplicate delivery city ignored | City=%s",
+            canonicalCity
+        );
+        LogMessage(SPF_LOG_INFO, buffer);
+        return;
+    }
+
+    const uint64_t goal = g_deliveryCitiesGoal.load(std::memory_order_relaxed);
+    char buffer[384]{};
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "[AP DELIVERY CITY] First completed delivery in city | City=%s | Progress=%llu/%llu | Location=%s",
+        canonicalCity,
+        static_cast<unsigned long long>(completedCityCount),
+        static_cast<unsigned long long>(goal),
+        locationName.c_str()
+    );
+    LogMessage(SPF_LOG_INFO, buffer);
+
+    if (!saved)
+    {
+        LogMessage(SPF_LOG_ERROR,
+            "[AP DELIVERY CITY] Could not persist delivery-city check");
+    }
+
+    if (goal > 0 && completedCityCount >= goal)
+    {
+        g_deliveryCityGoalCompletionPending.store(true, std::memory_order_release);
+        LogMessage(SPF_LOG_INFO,
+            "[AP GOAL] Delivery-city target reached; goal completion queued for the Archipelago client");
+    }
+}
+
+static int FindTelemetryCityIndex(const char* cityId, const char* cityName)
+{
+    if (cityId && cityId[0] != '\0')
+    {
+        const std::string id(cityId);
+        int index = FindBaseGameCityIndex(id);
+        if (index >= 0)
+            return index;
+
+        // Some SCS identifiers are qualified (for example "city.luxembourg").
+        const size_t separator = id.find_last_of("./\\");
+        if (separator != std::string::npos && separator + 1 < id.size())
+        {
+            index = FindBaseGameCityIndex(id.substr(separator + 1));
+            if (index >= 0)
+                return index;
+        }
+    }
+
+    if (cityName && cityName[0] != '\0')
+        return FindBaseGameCityIndex(cityName);
+
+    return -1;
+}
+
+static void QueueDeliveryCityLocationChecks(const SPF_JobConstants& jobConstants)
+{
+    if (!g_apSlotReady.load(std::memory_order_acquire) ||
+        !g_deliveryCitiesGoalReceived.load(std::memory_order_acquire) ||
+        !g_deliveryCityCountingReceived.load(std::memory_order_acquire))
+    {
+        LogMessage(SPF_LOG_WARN,
+            "[DELIVERY CITY] Skipped: Archipelago slot goal settings are not ready yet");
+        return;
+    }
+
+    const uint64_t mode = g_deliveryCityCountingMode.load(std::memory_order_relaxed);
+    auto queueField = [](const char* id, const char* name, const char* fieldLabel)
+        {
+            const int index = FindTelemetryCityIndex(id, name);
+            if (index < 0 || static_cast<size_t>(index) >= BASE_GAME_CITY_COUNT)
+            {
+                char buffer[384]{};
+                std::snprintf(
+                    buffer,
+                    sizeof(buffer),
+                    "[DELIVERY CITY] Could not map %s city | id='%s' | name='%s'",
+                    fieldLabel,
+                    id ? id : "",
+                    name ? name : ""
+                );
+                LogMessage(SPF_LOG_WARN, buffer);
+                return;
+            }
+            QueueDeliveryCityLocationCheck(BASE_GAME_CITIES[static_cast<size_t>(index)]);
+        };
+
+    // Choice values are defined in options.py:
+    // 0 = destination, 1 = both, 2 = source.
+    if (mode == 0 || mode == 1)
+    {
+        queueField(
+            jobConstants.destination_city_id,
+            jobConstants.destination_city,
+            "destination"
+        );
+    }
+
+    if (mode == 1 || mode == 2)
+    {
+        queueField(
+            jobConstants.source_city_id,
+            jobConstants.source_city,
+            "source"
+        );
+    }
+}
+
 // ------------------------------------------------------------
 // WAIT
 // ------------------------------------------------------------
@@ -2109,6 +2338,36 @@ static bool SendPendingLocationChecks(SOCKET socketHandle)
             SPF_LOG_INFO,
             "[AP CHECK] Location check sent to Python"
         );
+    }
+
+    // Keep retrying until Python acknowledges the goal. The event is idempotent:
+    // mark_goal_complete() persists the result and safely accepts repeated requests.
+    if (g_deliveryCityGoalCompletionPending.load(std::memory_order_acquire))
+    {
+        static auto nextGoalAttempt =
+            (std::chrono::steady_clock::time_point::min)();
+        const auto goalNow = std::chrono::steady_clock::now();
+        if (goalNow >= nextGoalAttempt)
+        {
+            const std::string goalMessage =
+                std::string("{\"type\":\"goal_complete\",\"event_id\":\"") +
+                DELIVERY_CITY_GOAL_EVENT_ID + "\"}\n";
+
+            if (!BridgeSendAll(
+                socketHandle,
+                goalMessage.c_str(),
+                static_cast<int>(goalMessage.size())
+            ))
+            {
+                LogMessage(SPF_LOG_WARN,
+                    "[AP GOAL] Failed to send goal completion; reconnect/retry will follow");
+                return false;
+            }
+
+            nextGoalAttempt = goalNow + std::chrono::seconds(5);
+            LogMessage(SPF_LOG_INFO,
+                "[AP GOAL] Goal completion sent to Python; waiting for acknowledgement");
+        }
     }
 
     return true;
@@ -2343,6 +2602,78 @@ static void ApplyLevelLocationCountFromMessage(const std::string& message)
             "[LEVEL CONFIG] Level Location count received from slot: %llu%s",
             static_cast<unsigned long long>(rawCount),
             previous != rawCount ? " (updated)" : ""
+        );
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
+}
+
+static void ApplyDeliveryCitiesGoalFromMessage(const std::string& message)
+{
+    uint64_t rawGoal = 0;
+    if (!GetJsonUInt64Field(message, "delivery_cities_goal", rawGoal))
+        return;
+
+    // The currently published World city list contains base-game cities only.
+    if (rawGoal < 1 || rawGoal > BASE_GAME_CITY_COUNT ||
+        rawGoal > MAX_DELIVERY_CITIES_GOAL)
+    {
+        LogMessage(SPF_LOG_ERROR,
+            "[AP GOAL CONFIG] Rejected delivery_cities_goal: this build supports 1..BASE_GAME_CITY_COUNT base-game cities");
+        return;
+    }
+
+    const uint64_t previous = g_deliveryCitiesGoal.exchange(rawGoal);
+    const bool firstConfiguration =
+        !g_deliveryCitiesGoalReceived.exchange(true);
+
+    size_t completedCityCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+        completedCityCount = g_deliveryCities.size();
+    }
+    if (completedCityCount >= rawGoal)
+        g_deliveryCityGoalCompletionPending.store(true, std::memory_order_release);
+
+    if (firstConfiguration || previous != rawGoal)
+    {
+        char buffer[192]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP GOAL CONFIG] Delivery-city goal received: %llu different cities%s",
+            static_cast<unsigned long long>(rawGoal),
+            previous != rawGoal ? " (updated)" : ""
+        );
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
+}
+
+static void ApplyDeliveryCityCountingFromMessage(const std::string& message)
+{
+    uint64_t rawMode = 0;
+    if (!GetJsonUInt64Field(message, "delivery_city_counting", rawMode))
+        return;
+
+    if (rawMode > 2)
+    {
+        LogMessage(SPF_LOG_ERROR,
+            "[AP GOAL CONFIG] Rejected delivery_city_counting value (expected 0, 1, or 2)");
+        return;
+    }
+
+    const uint64_t previous = g_deliveryCityCountingMode.exchange(rawMode);
+    const bool firstConfiguration =
+        !g_deliveryCityCountingReceived.exchange(true);
+    if (firstConfiguration || previous != rawMode)
+    {
+        const char* modeName = rawMode == 0 ? "destination only" :
+            (rawMode == 1 ? "source + destination" : "source only");
+        char buffer[192]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP GOAL CONFIG] Delivery-city counting mode: %s",
+            modeName
         );
         LogMessage(SPF_LOG_INFO, buffer);
     }
@@ -2649,6 +2980,9 @@ static bool HandleReceivedItem(
     const std::string sourceLocationName =
         GetJsonStringField(message, "source_location_name");
 
+    uint64_t sourceLocationId = 0;
+    GetJsonUInt64Field(message, "source_location", sourceLocationId);
+
     uint64_t protocolVersion = 0;
     uint64_t itemIndex = 0;
     uint64_t expectedIndex = 0;
@@ -2677,6 +3011,7 @@ static bool HandleReceivedItem(
     bool duplicate = false;
     bool outOfOrder = false;
     bool unsupported = false;
+    bool suppressNotification = false;
 
     int64_t newLimit = 0;
     int64_t permanentCount = 0;
@@ -2739,6 +3074,63 @@ static bool HandleReceivedItem(
                 // placée dans la file. La commande jeu sera exécutée plus tard,
                 // lorsque le monde est chargé et qu'aucune mission n'est active.
                 g_pendingTruckRewards.emplace_back(truckId);
+            }
+            else if (itemKind == "delivery_city_completed" ||
+                itemName == "Delivery City Completed")
+            {
+                // Internal progression token locked to every Delivery City Location.
+                // Rebuild local progress from the source Location ID on a new PC/profile.
+                constexpr uint64_t LOCATION_ID_BASE = 0x455453330000ULL;
+                constexpr uint64_t DELIVERY_CITY_REWARD_LOCATION_ID_OFFSET = 0x2000ULL;
+                constexpr uint64_t DELIVERY_CITY_GOAL_LOCATION_ID_OFFSET = 0x3000ULL;
+                const uint64_t firstDeliveryCityRewardLocation =
+                    LOCATION_ID_BASE + DELIVERY_CITY_REWARD_LOCATION_ID_OFFSET;
+                const uint64_t firstDeliveryCityGoalLocation =
+                    LOCATION_ID_BASE + DELIVERY_CITY_GOAL_LOCATION_ID_OFFSET;
+
+                const char* canonical = nullptr;
+                if (sourceLocationId >= firstDeliveryCityGoalLocation &&
+                    sourceLocationId < firstDeliveryCityGoalLocation + BASE_GAME_CITY_COUNT)
+                {
+                    const size_t cityIndex = static_cast<size_t>(
+                        sourceLocationId - firstDeliveryCityGoalLocation);
+                    canonical = BASE_GAME_CITIES[cityIndex];
+                }
+                else if (sourceLocationId >= firstDeliveryCityRewardLocation &&
+                    sourceLocationId < firstDeliveryCityRewardLocation + BASE_GAME_CITY_COUNT)
+                {
+                    // Backward compatibility with older seeds where the token
+                    // was directly placed on the visible Delivery City Location.
+                    const size_t cityIndex = static_cast<size_t>(
+                        sourceLocationId - firstDeliveryCityRewardLocation);
+                    canonical = BASE_GAME_CITIES[cityIndex];
+                }
+                else
+                {
+                    constexpr const char* DELIVERY_CITY_GOAL_PREFIX = "Delivery City Goal: ";
+                    constexpr const char* DELIVERY_CITY_PREFIX = "Delivery City: ";
+                    if (sourceLocationName.compare(0, std::strlen(DELIVERY_CITY_GOAL_PREFIX), DELIVERY_CITY_GOAL_PREFIX) == 0)
+                    {
+                        const std::string cityName = sourceLocationName.substr(std::strlen(DELIVERY_CITY_GOAL_PREFIX));
+                        canonical = GetCanonicalBaseGameCity(cityName);
+                    }
+                    else if (sourceLocationName.compare(0, std::strlen(DELIVERY_CITY_PREFIX), DELIVERY_CITY_PREFIX) == 0)
+                    {
+                        const std::string cityName = sourceLocationName.substr(std::strlen(DELIVERY_CITY_PREFIX));
+                        canonical = GetCanonicalBaseGameCity(cityName);
+                    }
+                }
+
+                if (canonical)
+                    g_deliveryCities.insert(canonical);
+
+                const uint64_t configuredGoal =
+                    g_deliveryCitiesGoal.load(std::memory_order_relaxed);
+                if (configuredGoal > 0 && g_deliveryCities.size() >= configuredGoal)
+                    g_deliveryCityGoalCompletionPending.store(true, std::memory_order_release);
+
+                unsupported = true;
+                suppressNotification = true;
             }
             else if ((receivedSkillIndex = GetSkillIndexForItemKind(itemKind)) >= 0)
             {
@@ -2814,7 +3206,7 @@ static bool HandleReceivedItem(
 
     // Afficher la notification après sauvegarde de l'item,
     // sans attendre la réussite de l'envoi de item_ack.
-    if (!duplicate)
+    if (!duplicate && !suppressNotification)
     {
         const std::string displayItemName =
             !itemName.empty() ? itemName :
@@ -3167,6 +3559,8 @@ static void ArchipelagoBridgeWorker()
                     ApplyCityDiscoveryRadiusFromMessage(line);
                     ApplyDeliveryLocationCountFromMessage(line);
                     ApplyLevelLocationCountFromMessage(line);
+                    ApplyDeliveryCitiesGoalFromMessage(line);
+                    ApplyDeliveryCityCountingFromMessage(line);
                     ApplyPlayerNameFromMessage(line);
 
                     const std::string sessionId =
@@ -3220,6 +3614,8 @@ static void ArchipelagoBridgeWorker()
                     ApplyCityDiscoveryRadiusFromMessage(line);
                     ApplyDeliveryLocationCountFromMessage(line);
                     ApplyLevelLocationCountFromMessage(line);
+                    ApplyDeliveryCitiesGoalFromMessage(line);
+                    ApplyDeliveryCityCountingFromMessage(line);
                     ApplyPlayerNameFromMessage(line);
                     const std::string settingsSessionId = GetJsonStringField(line, "session_id");
                     if (!settingsSessionId.empty())
@@ -3260,10 +3656,24 @@ static void ArchipelagoBridgeWorker()
 
                 if (messageType == "goal_ack")
                 {
-                    QueueBridgeLog(
-                        SPF_LOG_INFO,
-                        "[AP GOAL] Python acknowledged goal completion"
-                    );
+                    const std::string eventId = GetJsonStringField(line, "event_id");
+                    bool accepted = false;
+                    if (eventId == DELIVERY_CITY_GOAL_EVENT_ID &&
+                        GetJsonBoolField(line, "accepted", accepted) && accepted)
+                    {
+                        g_deliveryCityGoalCompletionPending.store(false, std::memory_order_release);
+                        QueueBridgeLog(
+                            SPF_LOG_INFO,
+                            "[AP GOAL] Python acknowledged delivery-city goal completion"
+                        );
+                    }
+                    else
+                    {
+                        QueueBridgeLog(
+                            SPF_LOG_WARN,
+                            "[AP GOAL] Goal acknowledgement was invalid or rejected; retry remains pending"
+                        );
+                    }
                     continue;
                 }
 
@@ -3421,6 +3831,61 @@ static int64_t CalculateQuickJobsLimitLocked()
 // TELEMETRY - JOB STATE DETECTION
 // ============================================================
 
+// Cache changed job constants so the source/destination are still available
+// when SPF emits the one-frame "job.delivered" gameplay event.
+static void OnJobConstants(const SPF_JobConstants* data, void* /*userData*/)
+{
+    if (!data)
+        return;
+
+    const bool hasAnyCity =
+        data->source_city_id[0] != '\0' ||
+        data->source_city[0] != '\0' ||
+        data->destination_city_id[0] != '\0' ||
+        data->destination_city[0] != '\0';
+    if (!hasAnyCity)
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(g_jobConstantsMutex);
+        g_activeJobConstants = *data;
+        g_activeJobConstantsValid = true;
+    }
+}
+
+static bool RefreshActiveJobConstantsSnapshot()
+{
+    if (!g_coreAPI || !g_coreAPI->telemetry || !g_telemetryHandle ||
+        !g_coreAPI->telemetry->Tel_GetJobConstants)
+    {
+        return false;
+    }
+
+    SPF_JobConstants snapshot{};
+    // SPF requires sizeof(struct) for ABI-safe population. The return value,
+    // if any, is intentionally ignored so this works with void/bool getter variants.
+    g_coreAPI->telemetry->Tel_GetJobConstants(
+        g_telemetryHandle,
+        &snapshot,
+        sizeof(snapshot)
+    );
+
+    const bool hasAnyCity =
+        snapshot.source_city_id[0] != '\0' ||
+        snapshot.source_city[0] != '\0' ||
+        snapshot.destination_city_id[0] != '\0' ||
+        snapshot.destination_city[0] != '\0';
+    if (!hasAnyCity)
+        return false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_jobConstantsMutex);
+        g_activeJobConstants = snapshot;
+        g_activeJobConstantsValid = true;
+    }
+    return true;
+}
+
 // Cette fonction est appelée lorsqu'on reçoit un nouvel état on_job.
 // Seul le passage false -> true représente le début d'une mission.
 // À ce moment-là, un déblocage temporaire est consommé en priorité,
@@ -3486,6 +3951,12 @@ static void HandleJobStateChange(bool currentOnJob, const char* source)
 
     if (!jobStarted && !jobEnded)
         return;
+
+    if (jobStarted && !RefreshActiveJobConstantsSnapshot())
+    {
+        LogMessage(SPF_LOG_WARN,
+            "[DELIVERY CITY] Could not snapshot SPF job source/destination at mission start");
+    }
 
     // Sauvegarder la consommation du slot temporaire au démarrage de mission.
     if (jobStarted)
@@ -3609,6 +4080,9 @@ static bool InitializeJobStateFromTelemetry()
         g_previousOnJob = initialJobData.on_job;
         g_jobStateInitialized = true;
     }
+
+    if (initialJobData.on_job)
+        RefreshActiveJobConstantsSnapshot();
 
     char buffer[192];
     std::snprintf(
@@ -4297,8 +4771,40 @@ static void OnGameplayEvent(
     if (std::strcmp(event_id, "job.delivered") != 0)
         return;
 
-    // Une livraison terminée déclenche une LocationCheck.
+    // Une livraison terminée déclenche le check de livraison habituel.
     QueueDeliveryLocationCheck();
+
+    SPF_JobConstants deliveredJob{};
+    bool haveDeliveredJobConstants = false;
+    {
+        std::lock_guard<std::mutex> lock(g_jobConstantsMutex);
+        if (g_activeJobConstantsValid)
+        {
+            deliveredJob = g_activeJobConstants;
+            haveDeliveredJobConstants = true;
+        }
+    }
+
+    // Fallback au snapshot direct si le callback des constantes n'a pas encore fourni de données.
+    if (!haveDeliveredJobConstants)
+    {
+        haveDeliveredJobConstants = RefreshActiveJobConstantsSnapshot();
+        if (haveDeliveredJobConstants)
+        {
+            std::lock_guard<std::mutex> lock(g_jobConstantsMutex);
+            deliveredJob = g_activeJobConstants;
+        }
+    }
+
+    if (haveDeliveredJobConstants)
+    {
+        QueueDeliveryCityLocationChecks(deliveredJob);
+    }
+    else
+    {
+        LogMessage(SPF_LOG_WARN,
+            "[DELIVERY CITY] No SPF_JobConstants snapshot available for this completed delivery");
+    }
 
     if (!g_formattingAPI)
         return;
@@ -5199,6 +5705,13 @@ static void OnActivated(const SPF_Core_API* coreAPI)
     // Lire l'état initial avant l'inscription aux mises à jour.
     InitializeJobStateFromTelemetry();
 
+    g_jobConstantsCallback =
+        coreAPI->telemetry->Tel_RegisterForJobConstants(
+            g_telemetryHandle,
+            OnJobConstants,
+            nullptr
+        );
+
     g_jobDataCallback =
         coreAPI->telemetry->Tel_RegisterForJobData(
             g_telemetryHandle,
@@ -5222,6 +5735,9 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
     if (!g_jobDataCallback)
         LogMessage(SPF_LOG_ERROR, "Job data telemetry callback registration failed.");
+
+    if (!g_jobConstantsCallback)
+        LogMessage(SPF_LOG_ERROR, "[DELIVERY CITY] Job constants telemetry callback registration failed.");
 
     if (!g_gameplayCallback)
         LogMessage(SPF_LOG_ERROR, "Gameplay telemetry callback registration failed.");

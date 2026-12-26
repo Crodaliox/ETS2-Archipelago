@@ -3,6 +3,7 @@
 from worlds.AutoWorld import World
 
 from . import items, locations, regions, rules
+from .cities import BASE_GAME_CITIES
 from .config import GAME_NAME
 from .options import ETS2Options
 from .web_world import ETS2WebWorld
@@ -21,6 +22,33 @@ class ETS2World(World):
     item_name_to_id = items.ITEM_NAME_TO_ID
     location_name_to_id = locations.LOCATION_NAME_TO_ID
 
+    delivery_cities_goal: int = 15
+    delivery_cities_goal_was_randomized: bool = False
+
+    def generate_early(self) -> None:
+        """Resolve the delivery-city goal once, deterministically for this seed."""
+        configured_goal = int(self.options.delivery_cities_goal.value)
+        available_cities = len(BASE_GAME_CITIES)
+
+        self.delivery_cities_goal_was_randomized = bool(
+            self.options.randomize_delivery_cities_goal_count.value
+        )
+
+        # This World currently creates delivery-city checks for base-game cities
+        # only. For a fixed goal, reject an impossible value. In random mode the
+        # configured number is an upper bound, capped by the available city list.
+        if self.delivery_cities_goal_was_randomized:
+            random_upper_bound = min(configured_goal, available_cities)
+            self.delivery_cities_goal = self.random.randint(1, random_upper_bound)
+        else:
+            if configured_goal > available_cities:
+                raise ValueError(
+                    f"Delivery Cities Goal is {configured_goal}, but this ETS2 World "
+                    f"currently supports only {available_cities} base-game cities. "
+                    "Reduce Delivery Cities Goal or add more supported cities/DLCs."
+                )
+            self.delivery_cities_goal = configured_goal
+
     def create_regions(self) -> None:
         regions.create_regions(self)
         locations.create_locations(self)
@@ -30,6 +58,13 @@ class ETS2World(World):
 
     def set_rules(self) -> None:
         rules.set_rules(self)
+        self.multiworld.completion_condition[self.player] = (
+            lambda state: state.has(
+                "Delivery City Completed",
+                self.player,
+                self.delivery_cities_goal,
+            )
+        )
 
     def create_item(self, name: str) -> items.ETS2Item:
         return items.create_item(self, name)
@@ -40,9 +75,13 @@ class ETS2World(World):
         return "Nothing"
 
     def fill_slot_data(self) -> dict[str, int]:
-        """Expose runtime settings needed by the ETS2 SPF plugin."""
+        """Expose runtime settings needed by the ETS2 SPF plugin/client."""
         return {
             "city_discovery_radius": int(self.options.city_discovery_radius.value),
             "delivery_location_count": int(self.options.delivery_location_count.value),
             "level_location_count": int(self.options.level_location_count.value),
+            "delivery_cities_goal": int(self.delivery_cities_goal),
+            # 0 = destination, 1 = source + destination, 2 = source.
+            "delivery_city_counting": int(self.options.delivery_city_counting.value),
+            "delivery_cities_goal_randomized": int(self.delivery_cities_goal_was_randomized),
         }

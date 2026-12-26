@@ -96,11 +96,23 @@ BASE_GAME_CITIES: tuple[str, ...] = (
 )
 
 CITY_LOCATION_PREFIX = "City Discovered: "
+DELIVERY_CITY_LOCATION_PREFIX = "Delivery City: "
+DELIVERY_CITY_GOAL_LOCATION_PREFIX = "Delivery City Goal: "
 
 
 def city_location_name(city_name: str) -> str:
-    """Return the canonical Archipelago Location name for a city."""
+    """Return the canonical Archipelago Location name for a city-discovery check."""
     return f"{CITY_LOCATION_PREFIX}{city_name}"
+
+
+def delivery_city_location_name(city_name: str) -> str:
+    """Return the reward Location name for a completed-delivery city check."""
+    return f"{DELIVERY_CITY_LOCATION_PREFIX}{city_name}"
+
+
+def delivery_city_goal_location_name(city_name: str) -> str:
+    """Return the internal Location name used to count a city toward the final goal."""
+    return f"{DELIVERY_CITY_GOAL_LOCATION_PREFIX}{city_name}"
 
 
 if len(BASE_GAME_CITIES) != len(set(BASE_GAME_CITIES)):

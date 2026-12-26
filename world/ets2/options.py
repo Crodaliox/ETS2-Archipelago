@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from Options import PerGameCommonOptions, Range, Toggle
+from Options import PerGameCommonOptions, Range, Toggle, Choice
 
 
 class FillEmptyLocationsWithTemporaryJobs(Toggle):
@@ -30,12 +30,39 @@ class CityDiscoveryRadius(Range):
 
 
 class DeliveryLocationCount(Range):
-    """Number of delivery Locations available in the Archipelago World."""
+    """Number of ordinary delivery Locations available in the Archipelago World."""
 
     display_name = "Number of Delivery Locations"
     range_start = 0
     range_end = 1000
-    default = 2
+    default = 0
+
+
+class DeliveryCitiesGoal(Range):
+    """Number (or random upper bound) of different cities requiring a completed delivery."""
+
+    display_name = "Delivery Cities Goal"
+    range_start = 1
+    range_end = 1000
+    default = 15
+
+
+class RandomizeDeliveryCitiesGoalCount(Toggle):
+    """Choose a random goal between 1 and the configured Delivery Cities Goal."""
+
+    display_name = "Randomize Delivery Cities Goal"
+
+
+class DeliveryCityCounting(Choice):
+    """Choose whether the source city, destination city, or both count after a completed delivery."""
+
+    display_name = "Delivery City Counting"
+
+    option_destination = 0
+    option_both = 1
+    option_source = 2
+
+    default = 0
 
 
 class LevelLocationCount(Range):
@@ -53,4 +80,7 @@ class ETS2Options(PerGameCommonOptions):
     permanent_quick_job_count: PermanentQuickJobCount
     city_discovery_radius: CityDiscoveryRadius
     delivery_location_count: DeliveryLocationCount
+    delivery_cities_goal: DeliveryCitiesGoal
+    randomize_delivery_cities_goal_count: RandomizeDeliveryCitiesGoalCount
+    delivery_city_counting: DeliveryCityCounting
     level_location_count: LevelLocationCount

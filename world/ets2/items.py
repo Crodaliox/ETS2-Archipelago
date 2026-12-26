@@ -86,6 +86,10 @@ ITEM_NAME_TO_ID["Nothing"] = ITEM_ID_BASE + 100
 for offset, item_name in enumerate(SKILL_ITEM_KIND_BY_NAME, start=101):
     ITEM_NAME_TO_ID[item_name] = ITEM_ID_BASE + offset
 
+# Internal progression item returned by each paired Delivery City Goal Location.
+# The visible Delivery City reward Location instead receives a normal item-pool item.
+ITEM_NAME_TO_ID["Delivery City Completed"] = ITEM_ID_BASE + 110
+
 
 class ETS2Item(Item):
     game = GAME_NAME
@@ -96,6 +100,7 @@ ITEM_CLASSIFICATIONS: dict[str, ItemClassification] = {
     "Permanent Quick Job": ItemClassification.progression,
     **{name: ItemClassification.progression for name in TRUCK_ITEM_KIND_BY_NAME},
     **{name: ItemClassification.progression for name in SKILL_ITEM_KIND_BY_NAME},
+    "Delivery City Completed": ItemClassification.progression,
     "Nothing": ItemClassification.filler,
 }
 
@@ -112,7 +117,7 @@ def create_item(world: ETS2World, name: str) -> ETS2Item:
 
 
 def create_items(world: ETS2World) -> None:
-    """Create configured rewards and fill the remaining locations."""
+    """Create configured rewards and fill the remaining unlocked locations."""
     permanent_job_count = int(world.options.permanent_quick_job_count.value)
 
     skill_item_names = [
@@ -128,19 +133,20 @@ def create_items(world: ETS2World) -> None:
         *skill_item_names,
     ]
 
-    # Count only this player's generated Locations (not every possible
-    # Location name in the static datapackage mapping).
-    actual_location_count = len(
-        world.get_region(ORIGIN_REGION_NAME).locations
+    # Locked Delivery City items do not belong to the item pool. Count only
+    # locations that are still empty so the pool exactly matches fillable slots.
+    region_locations = world.get_region(ORIGIN_REGION_NAME).locations
+    unfilled_location_count = sum(
+        1 for location in region_locations if location.item is None
     )
-    missing_item_count = actual_location_count - len(fixed_item_names)
+    missing_item_count = unfilled_location_count - len(fixed_item_names)
 
     if missing_item_count < 0:
         raise ValueError(
             f"ETS2 has {len(fixed_item_names)} fixed items "
             f"(including {permanent_job_count} Permanent Quick Jobs and "
-            f"{len(skill_item_names)} skill upgrades) "
-            f"but only {actual_location_count} locations. "
+            f"{len(skill_item_names)} skill upgrades) but only "
+            f"{unfilled_location_count} unlocked locations. "
             "Reduce the number of Permanent Quick Jobs or add more locations."
         )
 

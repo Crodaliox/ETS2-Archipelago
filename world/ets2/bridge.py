@@ -12,12 +12,55 @@ import logging
 from typing import Any, TYPE_CHECKING
 
 from .config import BRIDGE_HOST, BRIDGE_PORT, BRIDGE_PROTOCOL_VERSION
+from .locations import DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID
 
 if TYPE_CHECKING:
     from .client import ETS2Context
 
 logger = logging.getLogger("ETS2Bridge")
 MAX_MESSAGE_BYTES = 64 * 1024
+
+
+def _delivery_city_goal_settings(context: "ETS2Context") -> dict[str, int | bool]:
+    """Return the resolved per-seed delivery-city goal settings for SPF."""
+    try:
+        goal = int(getattr(context, "delivery_cities_goal", 15))
+    except (TypeError, ValueError):
+        goal = 15
+    if not 1 <= goal <= 1000:
+        goal = 15
+
+    try:
+        counting_mode = int(getattr(context, "delivery_city_counting", 0))
+    except (TypeError, ValueError):
+        counting_mode = 0
+    if counting_mode not in (0, 1, 2):
+        counting_mode = 0
+
+    return {
+        "delivery_cities_goal": goal,
+        # 0 = destination, 1 = source + destination, 2 = source.
+        "delivery_city_counting": counting_mode,
+        "delivery_cities_goal_randomized": bool(
+            getattr(context, "delivery_cities_goal_randomized", False)
+        ),
+    }
+
+
+def _log_delivery_city_goal(context: "ETS2Context") -> None:
+    settings = _delivery_city_goal_settings(context)
+    modes = {
+        0: "destination only",
+        1: "source and destination",
+        2: "source only",
+    }
+    randomized = " (randomized for this seed)" if settings["delivery_cities_goal_randomized"] else ""
+    logger.info(
+        "[ETS2 GOAL] Complete deliveries in %s different cities | counting=%s%s",
+        settings["delivery_cities_goal"],
+        modes[settings["delivery_city_counting"]],
+        randomized,
+    )
 
 
 class LocalBridge:
@@ -164,6 +207,7 @@ class LocalBridge:
                 "city_discovery_radius": int(self.context.city_discovery_radius),
                 "delivery_location_count": int(self.context.delivery_location_count),
                 "level_location_count": int(self.context.level_location_count),
+                **_delivery_city_goal_settings(self.context),
                 "player_name": self.context.player_name,
             }, writer)
             self.connected.set()
@@ -172,6 +216,7 @@ class LocalBridge:
             logger.info("[ETS2 BRIDGE] SPF plugin connected at %s:%s.", self.host, self.port)
             if self.context.is_archipelago_connected:
                 logger.info("[ETS2 BRIDGE] Archipelago server: CONNECTED")
+                _log_delivery_city_goal(self.context)
                 logger.info("[ETS2 BRIDGE] ETS2 and Archipelago can now communicate.")
             else:
                 logger.warning("[ETS2 BRIDGE] The ETS2 plugin is connected, but no Archipelago slot is connected.")
@@ -199,6 +244,21 @@ class LocalBridge:
             event_id = str(message.get("event_id", ""))
             try:
                 accepted, location_id = await self.context.queue_location_check(message)
+
+                # Each visible Delivery City reward check is paired with an
+                # internal event Location carrying "Delivery City Completed".
+                # This lets the city Location award a normal randomized item
+                # while the hidden companion keeps the final-goal counter.
+                goal_location_id = DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID.get(location_id)
+                if goal_location_id is not None:
+                    goal_accepted, _ = await self.context.queue_location_check({
+                        "location_id": goal_location_id
+                    })
+                    if not goal_accepted:
+                        raise ValueError(
+                            f"Could not queue internal Delivery City Goal Location {goal_location_id}"
+                        )
+
                 await self._send({
                     "type": "location_ack",
                     "event_id": event_id,
@@ -237,8 +297,10 @@ class LocalBridge:
             "city_discovery_radius": int(self.context.city_discovery_radius),
             "delivery_location_count": int(self.context.delivery_location_count),
             "level_location_count": int(self.context.level_location_count),
+            **_delivery_city_goal_settings(self.context),
             "player_name": self.context.player_name,
         })
+        _log_delivery_city_goal(self.context)
 
     async def send_item_and_wait(self, payload: dict[str, Any]) -> None:
         """Send one item reliably; retry after disconnect/timeout until C++ acknowledges it."""
