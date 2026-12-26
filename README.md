@@ -163,7 +163,7 @@ The integration requires SPF Framework, the ETS2 Archipelago plugin, and the Arc
 
 The ETS2 plugin relies on **SPF Framework v1.2.9** to interact with the game. SPF must be installed before installing the ETS2 Archipelago plugin.
 
-1. Download **SPF Framework v1.2.9** from the [official GitHub releases page](https://github.com/TrackAndTruckDevs/SPF-Framework/releases).
+1. Download **SPF Framework v1.2.9** from the [official GitHub releases page](https://github.com/TrackAndTruckDevs/SPF-Framework/releases). 
 2. Choose one of the following installation methods.
 
 #### Option A: Automatic Installation (Recommended)
@@ -424,7 +424,7 @@ Feedback, bug reports, and contributions are welcome!
 ## Acknowledgements
 
 - [Archipelago](https://archipelago.gg/) – For the MultiWorld randomizer framework.
-- **SPF** – For providing the framework and APIs used to interact with Euro Truck Simulator 2.
+- [SPF](https://github.com/TrackAndTruckDevs/SPF-Framework) – For providing the framework and APIs used to interact with Euro Truck Simulator 2.
 - [SCS Software](https://www.scssoft.com/) – For developing Euro Truck Simulator 2.
 
 ## License
