@@ -167,6 +167,11 @@ struct PendingUiNotification
     UiNotificationType type;
 };
 
+// Persistent connection-state warnings. These handles are created and hidden
+// only from DrawNotificationPump, i.e. on the SPF UI thread.
+static SPF_Notification_Handle g_bridgeDisconnectedWarningHandle = nullptr;
+static SPF_Notification_Handle g_slotDisconnectedWarningHandle = nullptr;
+
 // ============================================================
 // CITY DISCOVERY - REAL-TIME PROXIMITY
 // ============================================================
@@ -343,6 +348,19 @@ static std::condition_variable g_bridgeWaitCv;
 
 static std::mutex g_spfLogMutex;
 
+// SPF log messages are forwarded to the Archipelago client over the existing
+// bridge. Producers only enqueue; the TCP worker is the sole network sender.
+struct PendingBridgeLog
+{
+    std::string level;
+    std::string message;
+};
+
+static std::mutex g_bridgeLogMutex;
+static std::deque<PendingBridgeLog> g_pendingBridgeLogs;
+static size_t g_droppedBridgeLogCount = 0;
+static constexpr size_t MAX_PENDING_BRIDGE_LOGS = 512;
+
 // ============================================================
 // ARCHIPELAGO ITEM NOTIFICATIONS
 // ============================================================
@@ -385,17 +403,72 @@ static void OnWorldUnloaded();
 // LOGGING
 // ------------------------------------------------------------
 
+static const char* GetBridgeLogLevelName(SPF_LogLevel level)
+{
+    if (level == SPF_LOG_ERROR)
+        return "error";
+    if (level == SPF_LOG_WARN)
+        return "warning";
+    return "info";
+}
+
+// Only relay the four Archipelago-related message groups requested:
+// 1) TCP connection/disconnection and bridge handshake,
+// 2) Archipelago slot connection state,
+// 3) final delivery-city goal configuration/progress.
+// All other plugin logs remain visible in SPF, but are not copied to AP.
+static bool ShouldForwardToArchipelagoConsole(const char* message)
+{
+    if (!message)
+        return false;
+
+    static constexpr const char* ALLOWED_PREFIXES[] =
+    {
+        "[AP TCP]",
+        "[AP SESSION]",
+        "[AP GOAL]",
+        "[AP GOAL CONFIG]",
+        "[AP DELIVERY CITY]"
+    };
+
+    for (const char* prefix : ALLOWED_PREFIXES)
+    {
+        if (std::strncmp(message, prefix, std::strlen(prefix)) == 0)
+            return true;
+    }
+
+    return false;
+}
+
 static void LogMessage(SPF_LogLevel level, const char* message)
 {
     if (!message)
         return;
 
-    std::lock_guard<std::mutex> lock(g_spfLogMutex);
+    // Preserve the original SPF console output.
+    {
+        std::lock_guard<std::mutex> lock(g_spfLogMutex);
+        if (g_loggerAPI && g_loggerHandle)
+            g_loggerAPI->Log(g_loggerHandle, level, message);
+    }
 
-    if (!g_loggerAPI || !g_loggerHandle)
-        return;
+    // Forward only the explicitly requested Archipelago events. All unrelated
+    // plugin diagnostics continue to appear in SPF, but stay out of AP chat.
+    // Never send TCP data from a telemetry or UI callback thread.
+    if (ShouldForwardToArchipelagoConsole(message))
+    {
+        std::lock_guard<std::mutex> lock(g_bridgeLogMutex);
+        if (g_pendingBridgeLogs.size() >= MAX_PENDING_BRIDGE_LOGS)
+        {
+            g_pendingBridgeLogs.pop_front();
+            ++g_droppedBridgeLogCount;
+        }
 
-    g_loggerAPI->Log(g_loggerHandle, level, message);
+        g_pendingBridgeLogs.push_back(PendingBridgeLog{
+            GetBridgeLogLevelName(level),
+            message
+            });
+    }
 }
 
 static void QueueBridgeLog(
@@ -2291,6 +2364,105 @@ static bool BridgeSendAll(
     return sent == length;
 }
 
+static std::string EscapeJsonString(const std::string& value)
+{
+    std::string escaped;
+    escaped.reserve(value.size() + 16);
+
+    for (unsigned char ch : value)
+    {
+        switch (ch)
+        {
+        case '\"': escaped += "\\\""; break;
+        case '\\': escaped += "\\\\"; break;
+        case '\b': escaped += "\\b"; break;
+        case '\f': escaped += "\\f"; break;
+        case '\n': escaped += "\\n"; break;
+        case '\r': escaped += "\\r"; break;
+        case '\t': escaped += "\\t"; break;
+        default:
+            if (ch < 0x20)
+            {
+                char unicodeEscape[7]{};
+                std::snprintf(
+                    unicodeEscape,
+                    sizeof(unicodeEscape),
+                    "\\u%04x",
+                    static_cast<unsigned int>(ch)
+                );
+                escaped += unicodeEscape;
+            }
+            else
+            {
+                escaped.push_back(static_cast<char>(ch));
+            }
+            break;
+        }
+    }
+
+    return escaped;
+}
+
+// Called only by ArchipelagoBridgeWorker, which owns the connected socket.
+// A failed send puts the current log back at the front for the next connection.
+static bool SendPendingBridgeLogs(SOCKET socketHandle)
+{
+    constexpr size_t MAX_LOGS_PER_PUMP = 64;
+
+    for (size_t sentCount = 0; sentCount < MAX_LOGS_PER_PUMP; ++sentCount)
+    {
+        PendingBridgeLog pending;
+        bool haveMessage = false;
+
+        {
+            std::lock_guard<std::mutex> lock(g_bridgeLogMutex);
+            if (!g_pendingBridgeLogs.empty())
+            {
+                pending = std::move(g_pendingBridgeLogs.front());
+                g_pendingBridgeLogs.pop_front();
+                haveMessage = true;
+            }
+            else if (g_droppedBridgeLogCount > 0)
+            {
+                pending.level = "warning";
+                pending.message =
+                    "[SPF LOG] Some messages were omitted because the forwarding queue was full (count=" +
+                    std::to_string(g_droppedBridgeLogCount) + ")";
+                g_droppedBridgeLogCount = 0;
+                haveMessage = true;
+            }
+        }
+
+        if (!haveMessage)
+            return true;
+
+        const std::string jsonLine =
+            std::string("{\"type\":\"log\",\"level\":\"") +
+            pending.level +
+            "\",\"message\":\"" +
+            EscapeJsonString(pending.message) +
+            "\"}\n";
+
+        if (!BridgeSendAll(
+            socketHandle,
+            jsonLine.c_str(),
+            static_cast<int>(jsonLine.size())
+        ))
+        {
+            std::lock_guard<std::mutex> lock(g_bridgeLogMutex);
+            g_pendingBridgeLogs.push_front(std::move(pending));
+            while (g_pendingBridgeLogs.size() > MAX_PENDING_BRIDGE_LOGS)
+            {
+                g_pendingBridgeLogs.pop_back();
+                ++g_droppedBridgeLogCount;
+            }
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // ============================================================
 // SEND PENDING LOCATION CHECKS
 // ============================================================
@@ -3487,7 +3659,8 @@ static void ArchipelagoBridgeWorker()
                     error == WSAEWOULDBLOCK)
                 {
                     if (handshakeCompleted &&
-                        !SendPendingLocationChecks(socketHandle))
+                        (!SendPendingBridgeLogs(socketHandle) ||
+                            !SendPendingLocationChecks(socketHandle)))
                     {
                         break;
                     }
@@ -3575,18 +3748,31 @@ static void ArchipelagoBridgeWorker()
                                 SPF_LOG_ERROR,
                                 "[AP STATE] Could not restore Archipelago session state"
                             );
+                            QueueBridgeLog(
+                                SPF_LOG_ERROR,
+                                "[AP SESSION] Slot is connected, but local session state could not be restored"
+                            );
                         }
                         else
                         {
-                            g_apSlotReady.store(true);
+                            const bool wasReady = g_apSlotReady.exchange(true);
+                            if (!wasReady)
+                            {
+                                QueueBridgeLog(
+                                    SPF_LOG_INFO,
+                                    "[AP SESSION] Connected to Archipelago slot"
+                                );
+                            }
                         }
                     }
                     else
                     {
-                        g_apSlotReady.store(false);
+                        const bool wasReady = g_apSlotReady.exchange(false);
                         QueueBridgeLog(
                             SPF_LOG_WARN,
-                            "[AP TCP] Local bridge connected; no Archipelago slot is attached yet"
+                            wasReady
+                            ? "[AP SESSION] Archipelago slot disconnected"
+                            : "[AP SESSION] Local bridge connected; waiting for an Archipelago slot"
                         );
                     }
 
@@ -3621,13 +3807,35 @@ static void ArchipelagoBridgeWorker()
                     if (!settingsSessionId.empty())
                     {
                         if (LoadPluginStateForSession(settingsSessionId))
-                            g_apSlotReady.store(true);
+                        {
+                            const bool wasReady = g_apSlotReady.exchange(true);
+                            if (!wasReady)
+                            {
+                                QueueBridgeLog(
+                                    SPF_LOG_INFO,
+                                    "[AP SESSION] Connected to Archipelago slot"
+                                );
+                            }
+                        }
                         else
+                        {
                             g_apSlotReady.store(false);
+                            QueueBridgeLog(
+                                SPF_LOG_ERROR,
+                                "[AP SESSION] Slot settings received, but local session state could not be restored"
+                            );
+                        }
                     }
                     else
                     {
-                        g_apSlotReady.store(false);
+                        const bool wasReady = g_apSlotReady.exchange(false);
+                        if (wasReady)
+                        {
+                            QueueBridgeLog(
+                                SPF_LOG_WARN,
+                                "[AP SESSION] Disconnected from Archipelago slot"
+                            );
+                        }
                     }
                     continue;
                 }
@@ -3685,13 +3893,15 @@ static void ArchipelagoBridgeWorker()
                 break;
 
             if (handshakeCompleted &&
-                !SendPendingLocationChecks(socketHandle))
+                (!SendPendingBridgeLogs(socketHandle) ||
+                    !SendPendingLocationChecks(socketHandle)))
             {
                 break;
             }
         }
 
         g_bridgeConnected.store(false);
+        g_apSlotReady.store(false, std::memory_order_release);
 
         closesocket(socketHandle);
 
@@ -3709,6 +3919,7 @@ static void ArchipelagoBridgeWorker()
     }
 
     g_bridgeConnected.store(false);
+    g_apSlotReady.store(false, std::memory_order_release);
 
     WSACleanup();
 
@@ -3758,6 +3969,7 @@ static void StopArchipelagoBridge()
         g_bridgeThread.join();
 
     g_bridgeConnected.store(false);
+    g_apSlotReady.store(false, std::memory_order_release);
 }
 
 // ============================================================
@@ -5353,6 +5565,136 @@ static void OnUpdate()
 // PLUGIN MANIFEST
 // ============================================================
 
+static void UpdateConnectionStateWarnings(SPF_UI_API* ui)
+{
+    if (!ui || !ui->UI_ShowNotification || !ui->UI_HideNotification)
+        return;
+
+    const bool bridgeConnected =
+        g_bridgeConnected.load(std::memory_order_acquire);
+    const bool slotConnected =
+        g_apSlotReady.load(std::memory_order_acquire);
+    const bool fullyConnected = bridgeConnected && slotConnected;
+
+    // Emit one short success notification only when the complete connection
+    // transitions from unavailable to ready. It is intentionally not persistent.
+    static bool wasFullyConnected = false;
+
+    // State 1 has priority: without the local bridge there is no usable
+    // connection to the Archipelago Python client, regardless of slot state.
+    const bool shouldShowBridgeWarning = !bridgeConnected;
+    const bool shouldShowSlotWarning = bridgeConnected && !slotConnected;
+
+    // Hide warnings whose conditions have been resolved.
+    if (!shouldShowBridgeWarning && g_bridgeDisconnectedWarningHandle)
+    {
+        ui->UI_HideNotification(g_bridgeDisconnectedWarningHandle);
+        g_bridgeDisconnectedWarningHandle = nullptr;
+        LogMessage(SPF_LOG_INFO,
+            "[AP UI] Hidden bridge-disconnected warning; local bridge is connected");
+    }
+
+    if (!shouldShowSlotWarning && g_slotDisconnectedWarningHandle)
+    {
+        ui->UI_HideNotification(g_slotDisconnectedWarningHandle);
+        g_slotDisconnectedWarningHandle = nullptr;
+        LogMessage(SPF_LOG_INFO,
+            "[AP UI] Hidden slot-disconnected warning; Archipelago slot is connected or bridge is offline");
+    }
+
+    // Show one permanent warning for each unresolved state. Duration 0.0f
+    // means the notification remains until UI_HideNotification is called.
+    if (shouldShowBridgeWarning && !g_bridgeDisconnectedWarningHandle)
+    {
+        static constexpr const char* MESSAGE =
+            "Archipelago ETS2 client is not connected. Start the Euro Truck Simulator 2 Archipelago client.";
+
+        SPF_Notification_Params params{};
+        params.type = SPF_NOTIFICATION_WARNING;
+        params.message = MESSAGE;
+        params.mode = SPF_NOTIF_MODE_STACK;
+        params.duration = 0.0f;
+        params.r = 0.0f;
+        params.g = 0.0f;
+        params.b = 0.0f;
+        params.a = 0.0f;
+        params.custom_icon = nullptr;
+
+        g_bridgeDisconnectedWarningHandle = ui->UI_ShowNotification(&params);
+        if (g_bridgeDisconnectedWarningHandle)
+        {
+            LogMessage(SPF_LOG_WARN,
+                "[AP UI] Showing persistent warning: Archipelago ETS2 client is not connected");
+        }
+        else
+        {
+            LogMessage(SPF_LOG_ERROR,
+                "[AP UI] Could not create persistent bridge-disconnected warning");
+        }
+    }
+
+    if (shouldShowSlotWarning && !g_slotDisconnectedWarningHandle)
+    {
+        static constexpr const char* MESSAGE =
+            "SPF bridge is connected, but no Archipelago server is connected. Connect the Archipelago client to your archipelago server.";
+
+        SPF_Notification_Params params{};
+        params.type = SPF_NOTIFICATION_WARNING;
+        params.message = MESSAGE;
+        params.mode = SPF_NOTIF_MODE_STACK;
+        params.duration = 0.0f;
+        params.r = 0.0f;
+        params.g = 0.0f;
+        params.b = 0.0f;
+        params.a = 0.0f;
+        params.custom_icon = nullptr;
+
+        g_slotDisconnectedWarningHandle = ui->UI_ShowNotification(&params);
+        if (g_slotDisconnectedWarningHandle)
+        {
+            LogMessage(SPF_LOG_WARN,
+                "[AP UI] Showing persistent warning: Archipelago slot is not connected");
+        }
+        else
+        {
+            LogMessage(SPF_LOG_ERROR,
+                "[AP UI] Could not create persistent slot-disconnected warning");
+        }
+    }
+
+
+    if (fullyConnected && !wasFullyConnected)
+    {
+        static constexpr const char* MESSAGE =
+            "Archipelago is fully connected. The SPF bridge and Archipelago server are ready.";
+
+        SPF_Notification_Params params{};
+        params.type = SPF_NOTIFICATION_SUCCESS;
+        params.message = MESSAGE;
+        params.mode = SPF_NOTIF_MODE_STACK;
+        params.duration = 5.0f;
+        params.r = 0.0f;
+        params.g = 0.0f;
+        params.b = 0.0f;
+        params.a = 0.0f;
+        params.custom_icon = nullptr;
+
+        const SPF_Notification_Handle handle = ui->UI_ShowNotification(&params);
+        if (handle)
+        {
+            LogMessage(SPF_LOG_INFO,
+                "[AP UI] Full Archipelago connection established; success notification shown");
+        }
+        else
+        {
+            LogMessage(SPF_LOG_WARN,
+                "[AP UI] Could not create full-connection success notification");
+        }
+    }
+
+    wasFullyConnected = fullyConnected;
+}
+
 static void DrawNotificationPump(
     SPF_UI_API* ui,
     void* /*userData*/
@@ -5361,13 +5703,13 @@ static void DrawNotificationPump(
     static bool callbackLogged = false;
     static bool apiWarningLogged = false;
 
-    if (!ui || !ui->UI_ShowNotification)
+    if (!ui || !ui->UI_ShowNotification || !ui->UI_HideNotification)
     {
         if (!apiWarningLogged)
         {
             LogMessage(
                 SPF_LOG_ERROR,
-                "[AP UI] UI_ShowNotification unavailable in draw callback"
+                "[AP UI] UI_ShowNotification or UI_HideNotification unavailable in draw callback"
             );
 
             apiWarningLogged = true;
@@ -5387,6 +5729,10 @@ static void DrawNotificationPump(
     }
 
     apiWarningLogged = false;
+
+    // Connection warnings are persistent and state-driven; reconcile them on
+    // every UI frame, independently of the temporary notification queue.
+    UpdateConnectionStateWarnings(ui);
 
     static auto nextNotificationAt =
         std::chrono::steady_clock::time_point{};
