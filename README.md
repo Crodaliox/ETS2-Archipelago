@@ -415,6 +415,7 @@ Compatibility has been tested with:
 
 Planned features and improvements include:
 
+- **Tracker:** Develop web visual tracker (with interactive map maybe).
 - **DeathLink:** Add DeathLink support triggered when the player is towed.
 - **Truck Dealership Integration:** Allow truck purchases at dealerships to trigger Archipelago checks and item exchanges.
 - **Trailer Dealership Integration:** Allow trailer purchases at dealerships to trigger Archipelago checks and item exchanges.
