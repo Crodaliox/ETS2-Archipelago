@@ -216,11 +216,6 @@ class ETS2Context(CommonContext):
 
     def __init__(self, server_address: str | None = None, password: str | None = None) -> None:
         super().__init__(server_address, password)
-
-        # Ensure compatibility with CommonClient versions that do not
-        # initialize server_seed_name in CommonContext.__init__.
-        self.server_seed_name: str | None = getattr(self, "server_seed_name", None)
-
         self.bridge = LocalBridge(self)
         self.state_store = DurableStateStore()
         self.session_id: str | None = None
@@ -270,10 +265,31 @@ class ETS2Context(CommonContext):
         await self.get_username()
         await self.send_connect()
 
+    async def connection_closed(self) -> None:
+        # A later connection must establish its own seed identity from RoomInfo.
+        # Do not let a previous server's seed name survive a disconnect.
+        self.server_seed_name = None
+        await super().connection_closed()
+
     def _make_session_identity(self) -> tuple[str, str]:
-        seed = getattr(self, "server_seed_name", None) or "unknown-seed"
-        team = self.team if self.team is not None else -1
-        slot = self.slot if self.slot is not None else -1
+        # Never use a shared placeholder such as "unknown-seed". Doing so makes
+        # every new seed for the same team/slot reuse the same local item cursor
+        # and the same C++ progression file.
+        seed = getattr(self, "server_seed_name", None)
+        if not isinstance(seed, str) or not seed.strip():
+            raise RuntimeError(
+                "Archipelago RoomInfo has not supplied server_seed_name yet; "
+                "refusing to reuse a fallback session identity"
+            )
+
+        if self.team is None or self.slot is None:
+            raise RuntimeError(
+                "Archipelago team/slot identity is not available in Connected"
+            )
+
+        seed = seed.strip()
+        team = int(self.team)
+        slot = int(self.slot)
         plain = f"{seed}|{team}|{slot}"
         digest = hashlib.sha256(plain.encode("utf-8")).hexdigest()[:24]
         return plain, digest
@@ -399,10 +415,42 @@ class ETS2Context(CommonContext):
                 ", ".join(self.delivery_cities_goal_cities) or "NOT AVAILABLE",
             )
 
-            plain_identity, self.session_id = self._make_session_identity()
+            # Clear any previous connection identity before binding this slot.
+            # This prevents queued items from a previous server/seed being applied
+            # while the new Connected packet is being processed.
+            self.session_id = None
+            self.session_key = None
+            self.session_state = None
+            self._item_buffer.clear()
+
+            try:
+                plain_identity, session_id = self._make_session_identity()
+            except (RuntimeError, TypeError, ValueError) as exc:
+                logger.error(
+                    "[ETS2 SESSION] Cannot establish a unique seed identity; "
+                    "item delivery is paused: %s | server_seed_name=%r | team=%r | slot=%r",
+                    exc,
+                    self.server_seed_name,
+                    self.team,
+                    self.slot,
+                )
+                return
+
+            self.session_id = session_id
             self.session_key = plain_identity
             self.session_state = self.state_store.get_session(plain_identity)
             self.finished_game = bool(self.session_state.get("goal_complete", False))
+
+            logger.info(
+                "[ETS2 SESSION] Identity established | seed=%s | team=%s | slot=%s | "
+                "session_key=%s | session_id=%s | next_item_index=%s",
+                self.server_seed_name,
+                self.team,
+                self.slot,
+                plain_identity,
+                session_id,
+                self.session_state.get("next_item_index", 0),
+            )
 
             # Explicitly announce that the Archipelago slot/session is ready.
             logger.info("[AP SESSION] Connected to Archipelago slot")
@@ -443,6 +491,24 @@ class ETS2Context(CommonContext):
                 )
             logger.info("============================================================")
             logger.info("")
+
+        elif cmd == "RoomInfo":
+            # Do not rely on a particular CommonClient version to expose or
+            # populate server_seed_name. The RoomInfo packet is authoritative,
+            # and process_server_cmd dispatches this callback before Connected.
+            raw_seed_name = args.get("seed_name")
+            if isinstance(raw_seed_name, str) and raw_seed_name.strip():
+                self.server_seed_name = raw_seed_name.strip()
+                logger.info(
+                    "[ETS2 SESSION] RoomInfo received | seed_name=%s",
+                    self.server_seed_name,
+                )
+            else:
+                self.server_seed_name = None
+                logger.error(
+                    "[ETS2 SESSION] RoomInfo did not contain a valid seed_name; "
+                    "a safe per-seed session identity cannot be created"
+                )
 
         elif cmd == "ReceivedItems":
             self._queue_received_items(args)
@@ -489,58 +555,87 @@ class ETS2Context(CommonContext):
         task.add_done_callback(report_failure)
 
     def _queue_received_items(self, args: dict) -> None:
-        if not self.session_key:
-            logger.warning("ReceivedItems arrived before session identity was established; waiting for resync")
-            return
-
         start_index = args.get("index", 0)
         raw_items = args.get("items", [])
+
         if not isinstance(start_index, int) or not isinstance(raw_items, list):
-            logger.warning("Ignoring malformed ReceivedItems packet")
+            logger.error(
+                "[AP ITEM] Rejected malformed ReceivedItems packet | index=%r | items_type=%s",
+                start_index,
+                type(raw_items).__name__,
+            )
             return
+
+        if not self.session_key or not self.session_id or self.session_state is None:
+            logger.error(
+                "[AP ITEM] ReceivedItems arrived without an established ETS2 session; "
+                "requesting resynchronization | packet_index=%s | count=%s | seed=%r | team=%r | slot=%r",
+                start_index,
+                len(raw_items),
+                self.server_seed_name,
+                self.team,
+                self.slot,
+            )
+            # Do not silently drop a packet that CommonClient has already
+            # appended. Sync asks the server to replay the authoritative list.
+            self._schedule(
+                self.send_msgs([{"cmd": "Sync"}]),
+                "resync ETS2 received items without session",
+            )
+            return
+
+        next_index = int(self.session_state.get("next_item_index", 0))
 
         # CommonClient validates ReceivedItems indices and updates ctx.items_received
         # before invoking on_package. Compare the decoded entries to ensure that
         # this packet was accepted rather than rejected and answered with Sync.
         end_index = start_index + len(raw_items)
         if end_index > len(self.items_received):
-            logger.debug("CommonClient has not accepted this ReceivedItems packet yet")
+            logger.warning(
+                "[AP ITEM] ReceivedItems packet not yet present in CommonClient list | "
+                "end_index=%s | items_received=%s",
+                end_index,
+                len(self.items_received),
+            )
             return
 
         for offset, raw_item in enumerate(raw_items):
+            item_index = start_index + offset
             try:
                 expected = raw_item if isinstance(raw_item, NetworkItem) else NetworkItem(*raw_item)
-                accepted = self.items_received[start_index + offset]
+                accepted = self.items_received[item_index]
             except (TypeError, ValueError, IndexError):
-                logger.warning("Ignoring malformed item entry at index %s", start_index + offset)
+                logger.exception("[AP ITEM] Invalid item entry at index %s", item_index)
                 return
 
             if accepted != expected:
-                logger.debug("ReceivedItems packet was not appended by CommonClient; waiting for Sync response")
+                logger.warning(
+                    "[AP ITEM] ReceivedItems entry differs from CommonClient state | index=%s",
+                    item_index,
+                )
                 return
 
-            self._item_queue.put_nowait((self.session_key, start_index + offset, accepted))
+            self._item_queue.put_nowait((self.session_key, item_index, accepted))
+
 
         if self._item_worker_task is None or self._item_worker_task.done():
             self._item_worker_task = asyncio.create_task(self._item_worker(), name="ETS2 received item worker")
 
     def _item_name(self, item: NetworkItem) -> str:
-        # item.player is the source slot. Use that slot's game when available,
-        # then fall back to the ETS2 datapackage for source-less/admin items.
-        try:
-            if item.player in self.slot_info:
-                source_game = self.slot_info[item.player].game
-                name = self.item_names.lookup_in_game(item.item, source_game)
-                if not name.startswith("Unknown item"):
-                    return name
-        except (KeyError, AssertionError, AttributeError):
-            pass
+        # In a ReceivedItems packet, NetworkItem.player is the SENDING player
+        # (the player whose world contains the source location). The item ID,
+        # however, belongs to the RECEIVING game's item namespace. This client
+        # is ETS2, so always resolve it against the ETS2 datapackage.
         try:
             name = self.item_names.lookup_in_game(item.item, GAME_NAME)
             if not name.startswith("Unknown item"):
                 return name
-        except (KeyError, AssertionError):
-            pass
+        except (KeyError, AssertionError, AttributeError):
+            logger.exception(
+                "[AP ITEM] Could not resolve item id %s in target game %s",
+                item.item,
+                GAME_NAME,
+            )
         return f"Unknown item #{item.item}"
 
     def _item_source_details(self, item: NetworkItem) -> tuple[str, str]:
@@ -617,10 +712,39 @@ class ETS2Context(CommonContext):
 
     async def _apply_received_item(self, index: int, item: NetworkItem) -> None:
         if not self.session_state or not self.session_id:
+            logger.error(
+                "[AP ITEM] Cannot apply item because the ETS2 session is not initialized | index=%s",
+                index,
+            )
             return
 
         item_name = self._item_name(item)
+        item_kind = ITEM_KIND_BY_NAME.get(item_name)
         source_player_name, source_location_name = self._item_source_details(item)
+
+        try:
+            source_slot = self.slot_info.get(int(item.player))
+        except (AttributeError, TypeError, ValueError):
+            source_slot = None
+        source_game = getattr(source_slot, "game", "Unknown") if source_slot else "Unknown"
+
+        # Every item generated for the ETS2 world must have an explicit bridge
+        # mapping. Do not let the C++ plugin acknowledge and permanently discard
+        # an ETS2 item because a display-name lookup silently used another game.
+        if item_kind is None:
+            logger.error(
+                "[AP ITEM] No ITEM_KIND_BY_NAME mapping for received ETS2 item; "
+                "item is NOT acknowledged and the cursor is NOT advanced | "
+                "item_id=%s | item_name=%r | session_id=%s | index=%s",
+                int(item.item),
+                item_name,
+                self.session_id,
+                index,
+            )
+            await self.send_msgs([{"cmd": "Sync"}])
+            await asyncio.sleep(0.5)
+            return
+
         payload = {
             "type": "received_item",
             "protocol": 1,
@@ -628,7 +752,7 @@ class ETS2Context(CommonContext):
             "index": index,
             "item_id": int(item.item),
             "item_name": item_name,
-            "item_kind": ITEM_KIND_BY_NAME.get(item_name),
+            "item_kind": item_kind,
             "source_player": int(item.player),
             "source_location": int(item.location),
             "source_player_name": source_player_name,
@@ -643,7 +767,7 @@ class ETS2Context(CommonContext):
 
         self.session_state["next_item_index"] = index + 1
         self.state_store.save()
-        logger.info("SPF acknowledged item %s: %s", index, item_name)
+
 
     def _location_name_to_id(self, name: str) -> int:
         if not isinstance(name, str) or not name.strip():

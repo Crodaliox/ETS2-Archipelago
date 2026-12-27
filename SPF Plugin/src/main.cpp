@@ -15,6 +15,7 @@
 #include <SPF_Formatting_API.h>
 #include <SPF_Hooks_API.h>
 #include <SPF_GameConsole_API.h>
+#include <SPF_GameLog_API.h>
 #include <SPF_UI_API.h>
 
 #include <cstring>
@@ -125,6 +126,22 @@ static SPF_Telemetry_Handle* g_telemetryHandle = nullptr;
 static SPF_Telemetry_Callback_Handle* g_jobDataCallback = nullptr;
 static SPF_Telemetry_Callback_Handle* g_jobConstantsCallback = nullptr;
 static SPF_Telemetry_Callback_Handle* g_gameplayCallback = nullptr;
+
+// GameLog is used to distinguish an actual Quick Job selection from any other
+// transition to SPF_JobData::on_job == true (e.g. Freight Market).
+static const SPF_GameLog_API* g_gameLogAPI = nullptr;
+static SPF_GameLog_Handle* g_gameLogContext = nullptr;
+static SPF_GameLog_Callback_Handle* g_gameLogSubscription = nullptr;
+static std::atomic<bool> g_acceptQuickJobLogEvents{ false };
+
+// The GameLog callback and telemetry callback can arrive in either order.
+// Keep short-lived timestamps and pair a '[job selection]' log event with the
+// corresponding false -> true job-state transition on the game thread.
+static std::mutex g_quickJobEventMutex;
+static std::deque<std::chrono::steady_clock::time_point> g_pendingQuickJobSelections;
+static std::deque<std::chrono::steady_clock::time_point> g_pendingMissionStarts;
+static constexpr auto QUICK_JOB_EVENT_MATCH_WINDOW = std::chrono::seconds(5);
+static constexpr size_t MAX_PENDING_QUICK_JOB_EVENTS = 16;
 
 // Snapshot the active job's source/destination before the delivery event clears job data.
 static std::mutex g_jobConstantsMutex;
@@ -402,6 +419,9 @@ static size_t CountCompletedRequiredDeliveryCitiesLocked();
 static void QueueDeliveryCityLocationChecks(const SPF_JobConstants& jobConstants);
 static bool RefreshActiveJobConstantsSnapshot();
 static void OnJobConstants(const SPF_JobConstants* data, void* userData);
+static void OnQuickJobGameLogLine(const char* message, void* userData);
+static void RegisterQuickJobSelectionLogCallback(const SPF_Core_API* coreAPI);
+static void ProcessPendingQuickJobConsumptions();
 static void ProcessCityProximity();
 static void OnTruckData(const SPF_TruckData* truckData, void* userData);
 static bool RefreshCityCache();
@@ -1573,6 +1593,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         return false;
 
     bool hadPreviousSession = false;
+    std::string previousSessionId;
     uint64_t runtimeDeliveryCounter = 0;
     uint64_t runtimeHighestLevelCheckQueued = 0;
     std::set<std::string> runtimeDiscoveredCities;
@@ -1585,6 +1606,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
             return true;
 
         hadPreviousSession = !g_activeSessionId.empty();
+        previousSessionId = g_activeSessionId;
         runtimeDeliveryCounter = g_deliveryCheckCounter;
         runtimeHighestLevelCheckQueued = g_highestLevelCheckQueued;
         runtimeDiscoveredCities = g_discoveredCities;
@@ -1613,6 +1635,20 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
     if (existsError)
         return false;
 
+    {
+        char buffer[640]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP STATE] Switching session | previous=%s | requested=%s | previousSessionLoaded=%s | stateFileExists=%s",
+            previousSessionId.empty() ? "none" : previousSessionId.c_str(),
+            sessionId.c_str(),
+            hadPreviousSession ? "yes" : "no",
+            stateFileExists ? "yes" : "no"
+        );
+        LogMessage(SPF_LOG_INFO, buffer);
+    }
+
     // Si le plugin s'est connecté à Python avant que le slot AP ne soit
     // authentifié, des checks ont pu être générés sans session_id. Lors de
     // la première identification de session, ne pas perdre ce compteur ni
@@ -1628,6 +1664,7 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         pendingChecks = g_pendingLocationChecks;
     }
 
+    std::string storedSessionId;
     std::ifstream input(statePath, std::ios::binary);
 
     if (input)
@@ -1646,7 +1683,9 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
 
             try
             {
-                if (key == "next_item_index")
+                if (key == "session_id")
+                    storedSessionId = value;
+                else if (key == "next_item_index")
                     nextItemIndex = std::stoull(value);
                 else if (key == "permanent_quick_jobs")
                     permanentQuickJobs = std::stoll(value);
@@ -1732,6 +1771,28 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         }
     }
 
+    if (stateFileExists && !storedSessionId.empty() && storedSessionId != sessionId)
+    {
+        char buffer[512]{};
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[AP STATE] Refusing mismatched state file | requested=%s | fileSession=%s",
+            sessionId.c_str(),
+            storedSessionId.c_str()
+        );
+        LogMessage(SPF_LOG_ERROR, buffer);
+        return false;
+    }
+
+    if (stateFileExists && storedSessionId.empty())
+    {
+        LogMessage(
+            SPF_LOG_WARN,
+            "[AP STATE] Existing state file has no session_id field; accepting legacy state"
+        );
+    }
+
     if (permanentQuickJobs < 0)
         permanentQuickJobs = 0;
     if (temporaryQuickJobs < 0)
@@ -1815,6 +1876,13 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
         pendingCount = g_pendingLocationChecks.size();
     }
 
+    if (hadPreviousSession && previousSessionId != sessionId)
+    {
+        std::lock_guard<std::mutex> eventLock(g_quickJobEventMutex);
+        g_pendingQuickJobSelections.clear();
+        g_pendingMissionStarts.clear();
+    }
+
     SetQuickJobsDisplayLimit(
         (std::clamp<int64_t>)(
             permanentQuickJobs + temporaryQuickJobs,
@@ -1823,15 +1891,19 @@ static bool LoadPluginStateForSession(const std::string& sessionId)
             )
     );
 
-    char buffer[256];
+    char buffer[640];
 
     std::snprintf(
         buffer,
         sizeof(buffer),
-        "[AP STATE] Session restored | nextItemIndex=%llu | permanent=%lld | temporary=%lld | highestLevelCheck=%llu | pendingChecks=%llu",
+        "[AP STATE] Session restored | session=%s | previous=%s | file=%s | nextItemIndex=%llu | permanent=%lld | temporary=%lld | deliveryCounter=%llu | highestLevelCheck=%llu | pendingChecks=%llu",
+        sessionId.c_str(),
+        previousSessionId.empty() ? "none" : previousSessionId.c_str(),
+        stateFileExists ? "existing" : "new",
         static_cast<unsigned long long>(nextItemIndex),
         static_cast<long long>(permanentQuickJobs),
         static_cast<long long>(temporaryQuickJobs),
+        static_cast<unsigned long long>(deliveryCounter),
         static_cast<unsigned long long>(g_highestLevelCheckQueued),
         static_cast<unsigned long long>(pendingCount)
     );
@@ -1866,10 +1938,30 @@ static void LoadLastPluginSession()
 static void QueueDeliveryLocationCheck()
 {
     uint64_t deliveryNumber = 0;
+    std::string activeSessionId;
+    bool sessionReady = false;
 
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
-        deliveryNumber = ++g_deliveryCheckCounter;
+        activeSessionId = g_activeSessionId;
+        sessionReady =
+            !g_activeSessionId.empty() &&
+            g_apSlotEverConnected.load(std::memory_order_acquire);
+
+        // Do not attribute deliveries made before this process has authenticated
+        // an Archipelago slot to the previous seed restored from last_session.txt.
+        // Offline deliveries remain supported after a slot has connected once.
+        if (sessionReady)
+            deliveryNumber = ++g_deliveryCheckCounter;
+    }
+
+    if (!sessionReady)
+    {
+        LogMessage(
+            SPF_LOG_WARN,
+            "[AP CHECK] Delivery ignored because no Archipelago slot has been authenticated in this plugin run"
+        );
+        return;
     }
 
     // Nombre de Locations de livraison autorisées par les options YAML.
@@ -1938,7 +2030,8 @@ static void QueueDeliveryLocationCheck()
     std::snprintf(
         buffer,
         sizeof(buffer),
-        "[AP CHECK] Delivery check queued | Number=%llu | Location=%s | EventID=%s",
+        "[AP CHECK] Delivery check queued | Session=%s | Number=%llu | Location=%s | EventID=%s",
+        activeSessionId.c_str(),
         static_cast<unsigned long long>(deliveryNumber),
         locationName.c_str(),
         eventId.c_str()
@@ -3400,6 +3493,20 @@ static bool HandleReceivedItem(
         return true; // Keep the TCP connection alive; no ACK is sent.
     }
 
+    char receivedBuffer[768]{};
+    std::snprintf(
+        receivedBuffer,
+        sizeof(receivedBuffer),
+        "[AP ITEM] Received from Python | session=%s | index=%llu | item_name=%s | item_kind=%s | source_player=%s | source_location=%s",
+        sessionId.c_str(),
+        static_cast<unsigned long long>(itemIndex),
+        itemName.empty() ? "<empty>" : itemName.c_str(),
+        itemKind.empty() ? "<empty>" : itemKind.c_str(),
+        sourcePlayerName.empty() ? "<unknown>" : sourcePlayerName.c_str(),
+        sourceLocationName.empty() ? "<unknown>" : sourceLocationName.c_str()
+    );
+    LogMessage(SPF_LOG_INFO, receivedBuffer);
+
     if (!LoadPluginStateForSession(sessionId))
     {
         LogMessage(
@@ -3650,16 +3757,20 @@ static bool HandleReceivedItem(
         return false;
     }
 
-    char logBuffer[384];
+    char logBuffer[768];
 
     std::snprintf(
         logBuffer,
         sizeof(logBuffer),
-        "[AP ITEM] %s | Index=%llu | Kind=%s | Permanent=%lld | TemporaryAvailable=%lld | PendingTrucks=%llu | DisplayLimit=%lld",
+        "[AP ITEM] %s | Session=%s | Index=%llu | Name=%s | Kind=%s | Source=%s / %s | Permanent=%lld | TemporaryAvailable=%lld | PendingTrucks=%llu | DisplayLimit=%lld",
         duplicate ? "Duplicate already applied; ACK resent" :
         (unsupported ? "Item ignored and acknowledged" : "Item applied/queued and acknowledged"),
+        sessionId.c_str(),
         static_cast<unsigned long long>(itemIndex),
+        itemName.empty() ? "unknown" : itemName.c_str(),
         itemKind.empty() ? "unknown" : itemKind.c_str(),
+        sourcePlayerName.empty() ? "unknown" : sourcePlayerName.c_str(),
+        sourceLocationName.empty() ? "unknown" : sourceLocationName.c_str(),
         static_cast<long long>(permanentCount),
         static_cast<long long>(temporaryCount),
         static_cast<unsigned long long>(pendingTruckCount),
@@ -4268,13 +4379,14 @@ static void SetQuickJobsDisplayLimit(int64_t newLimit)
 
 // À appeler avec g_progressMutex verrouillé.
 //
-// IMPORTANT : la mission temporaire en cours n'est PAS comptée.
-// Le total représente uniquement les déblocages encore utilisables :
-//   - tous les déblocages permanents ;
-//   - les déblocages temporaires pas encore utilisés au démarrage d'une mission.
+// IMPORTANT : un déblocage temporaire est consommé uniquement après avoir
+// confirmé une sélection Quick Job ([job selection] dans le GameLog) et le
+// démarrage correspondant de la mission (transition on_job false -> true).
+// Le total représente les accès encore utilisables : permanents + temporaires
+// non encore consommés par une sélection Quick Job confirmée.
 //
 // Exemple : 1 permanent + 1 temporaire disponible = limite 2.
-// Après sélection de la mission temporaire : 1 permanent + 0 temporaire = 1.
+// Après démarrage du Quick Job confirmé : 1 permanent + 0 temporaire = 1.
 
 static int64_t CalculateQuickJobsLimitLocked()
 {
@@ -4350,18 +4462,183 @@ static bool RefreshActiveJobConstantsSnapshot()
     return true;
 }
 
-// Cette fonction est appelée lorsqu'on reçoit un nouvel état on_job.
-// Seul le passage false -> true représente le début d'une mission.
-// À ce moment-là, un déblocage temporaire est consommé en priorité,
-// quel que soit le Quick Job sélectionné.
-//
-// Un déblocage permanent n'est jamais diminué par cette fonction.
+// Le GameLog callback ne fait qu'enregistrer l'horodatage du marqueur exact
+// émis lors de la sélection d'une offre Quick Job.
+static void OnQuickJobGameLogLine(const char* message, void* /*userData*/)
+{
+    if (!g_acceptQuickJobLogEvents.load(std::memory_order_acquire) || !message)
+        return;
+
+    // Ce marqueur a été observé lors de la sélection d'une offre Quick Job.
+    // Ne pas se baser sur un simple changement de SPF_JobData::on_job.
+    if (!std::strstr(message, "[job selection]"))
+        return;
+
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_quickJobEventMutex);
+    g_pendingQuickJobSelections.push_back(now);
+
+    while (g_pendingQuickJobSelections.size() > MAX_PENDING_QUICK_JOB_EVENTS)
+        g_pendingQuickJobSelections.pop_front();
+}
+
+static void RegisterQuickJobSelectionLogCallback(const SPF_Core_API* coreAPI)
+{
+    if (!coreAPI || !coreAPI->gamelog)
+    {
+        LogMessage(SPF_LOG_WARN,
+            "[QJ JOB] SPF GameLog API unavailable; temporary Quick Jobs will not be consumed automatically");
+        return;
+    }
+
+    g_gameLogAPI = coreAPI->gamelog;
+    if (!g_gameLogAPI->GLog_GetContext || !g_gameLogAPI->GLog_RegisterCallback)
+    {
+        LogMessage(SPF_LOG_WARN,
+            "[QJ JOB] SPF GameLog API is missing required functions; temporary Quick Jobs will not be consumed automatically");
+        return;
+    }
+
+    g_gameLogContext = g_gameLogAPI->GLog_GetContext(PLUGIN_NAME);
+    if (!g_gameLogContext)
+    {
+        LogMessage(SPF_LOG_WARN,
+            "[QJ JOB] Could not get SPF GameLog context; temporary Quick Jobs will not be consumed automatically");
+        return;
+    }
+
+    g_gameLogSubscription = g_gameLogAPI->GLog_RegisterCallback(
+        g_gameLogContext,
+        OnQuickJobGameLogLine,
+        nullptr
+    );
+
+    if (!g_gameLogSubscription)
+    {
+        LogMessage(SPF_LOG_WARN,
+            "[QJ JOB] Could not register GameLog callback; temporary Quick Jobs will not be consumed automatically");
+        return;
+    }
+
+    g_acceptQuickJobLogEvents.store(true, std::memory_order_release);
+    LogMessage(SPF_LOG_INFO,
+        "[QJ JOB] GameLog callback registered; waiting for '[job selection]' before consuming temporary Quick Jobs");
+}
+
+// Le callback GameLog et la télémétrie peuvent arriver dans un ordre différent.
+// On met donc en file les débuts de mission et les sélections, puis on les
+// associe dans OnUpdate uniquement s'ils sont espacés de cinq secondes au plus.
+static void QueueMissionStartForQuickJobMatching()
+{
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_quickJobEventMutex);
+    g_pendingMissionStarts.push_back(now);
+
+    while (g_pendingMissionStarts.size() > MAX_PENDING_QUICK_JOB_EVENTS)
+        g_pendingMissionStarts.pop_front();
+}
+
+static void ProcessPendingQuickJobConsumptions()
+{
+    const auto now = std::chrono::steady_clock::now();
+    bool hasConfirmedQuickJobStart = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_quickJobEventMutex);
+
+        while (!g_pendingQuickJobSelections.empty() &&
+            now - g_pendingQuickJobSelections.front() > QUICK_JOB_EVENT_MATCH_WINDOW)
+        {
+            g_pendingQuickJobSelections.pop_front();
+        }
+
+        while (!g_pendingMissionStarts.empty() &&
+            now - g_pendingMissionStarts.front() > QUICK_JOB_EVENT_MATCH_WINDOW)
+        {
+            g_pendingMissionStarts.pop_front();
+        }
+
+        for (auto selection = g_pendingQuickJobSelections.begin();
+            selection != g_pendingQuickJobSelections.end();
+            ++selection)
+        {
+            bool matchedThisSelection = false;
+
+            for (auto start = g_pendingMissionStarts.begin();
+                start != g_pendingMissionStarts.end();
+                ++start)
+            {
+                const auto difference = (*selection > *start)
+                    ? (*selection - *start)
+                    : (*start - *selection);
+
+                if (difference <= QUICK_JOB_EVENT_MATCH_WINDOW)
+                {
+                    g_pendingMissionStarts.erase(start);
+                    g_pendingQuickJobSelections.erase(selection);
+                    hasConfirmedQuickJobStart = true;
+                    matchedThisSelection = true;
+                    break;
+                }
+            }
+
+            if (matchedThisSelection)
+                break; // Do not advance an iterator that was just erased.
+        }
+    }
+
+    if (!hasConfirmedQuickJobStart)
+        return;
+
+    int64_t permanentCount = 0;
+    int64_t temporaryCount = 0;
+    int64_t newLimit = 0;
+    bool consumed = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+
+        if (g_temporaryQuickJobsAvailable > 0)
+        {
+            --g_temporaryQuickJobsAvailable;
+            consumed = true;
+        }
+
+        permanentCount = g_permanentQuickJobs;
+        temporaryCount = g_temporaryQuickJobsAvailable;
+        newLimit = CalculateQuickJobsLimitLocked();
+    }
+
+    if (!consumed)
+        return;
+
+    SetQuickJobsDisplayLimit(newLimit);
+
+    if (!SavePluginState())
+    {
+        LogMessage(SPF_LOG_WARN,
+            "[AP STATE] Could not persist confirmed temporary Quick Job consumption");
+    }
+
+    char buffer[288];
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "[QJ JOB] Temporary Quick Job consumed | ConfirmedBy=GameLog+on_job | Permanent=%lld | TemporaryAvailable=%lld | DisplayLimit=%lld",
+        static_cast<long long>(permanentCount),
+        static_cast<long long>(temporaryCount),
+        static_cast<long long>(newLimit)
+    );
+    LogMessage(SPF_LOG_INFO, buffer);
+}
+
+// Cette fonction observe les changements d'état de mission, mais ne consomme
+// plus de jeton temporaire à elle seule : on_job est commun à plusieurs marchés.
 static void HandleJobStateChange(bool currentOnJob, const char* source)
 {
     bool firstState = false;
     bool jobStarted = false;
     bool jobEnded = false;
-    bool temporaryConsumed = false;
 
     int64_t newLimit = 0;
     int64_t permanentCount = 0;
@@ -4371,8 +4648,7 @@ static void HandleJobStateChange(bool currentOnJob, const char* source)
         std::lock_guard<std::mutex> lock(g_progressMutex);
 
         // Le tout premier état sert uniquement de référence.
-        // Cela évite de consommer un temporaire si le plugin est chargé
-        // alors qu'une mission est déjà en cours.
+        // Cela évite de traiter une mission déjà active comme une nouvelle sélection.
         if (!g_jobStateInitialized)
         {
             g_jobStateInitialized = true;
@@ -4384,14 +4660,6 @@ static void HandleJobStateChange(bool currentOnJob, const char* source)
             jobStarted = (!g_previousOnJob && currentOnJob);
             jobEnded = (g_previousOnJob && !currentOnJob);
             g_previousOnJob = currentOnJob;
-
-            // Toute nouvelle mission consomme un temporaire disponible
-            // avant de laisser les accès permanents intacts.
-            if (jobStarted && g_temporaryQuickJobsAvailable > 0)
-            {
-                --g_temporaryQuickJobsAvailable;
-                temporaryConsumed = true;
-            }
         }
 
         newLimit = CalculateQuickJobsLimitLocked();
@@ -4416,23 +4684,14 @@ static void HandleJobStateChange(bool currentOnJob, const char* source)
     if (!jobStarted && !jobEnded)
         return;
 
-    if (jobStarted && !RefreshActiveJobConstantsSnapshot())
-    {
-        LogMessage(SPF_LOG_WARN,
-            "[DELIVERY CITY] Could not snapshot SPF job source/destination at mission start");
-    }
-
-    // Sauvegarder la consommation du slot temporaire au démarrage de mission.
     if (jobStarted)
     {
-        SetQuickJobsDisplayLimit(newLimit);
+        QueueMissionStartForQuickJobMatching();
 
-        if (!SavePluginState())
+        if (!RefreshActiveJobConstantsSnapshot())
         {
-            LogMessage(
-                SPF_LOG_WARN,
-                "[AP STATE] Could not persist temporary Quick Job consumption"
-            );
+            LogMessage(SPF_LOG_WARN,
+                "[DELIVERY CITY] Could not snapshot SPF job source/destination at mission start");
         }
     }
 
@@ -4443,10 +4702,7 @@ static void HandleJobStateChange(bool currentOnJob, const char* source)
         std::snprintf(
             buffer,
             sizeof(buffer),
-            "[QJ JOB] Mission started | TemporaryConsumed=%s | "
-            "Permanent=%lld | TemporaryAvailable=%lld | DisplayLimit=%lld | Source=%s",
-            temporaryConsumed ? "yes" : "no",
-            static_cast<long long>(permanentCount),
+            "[QJ JOB] Mission started | TemporaryAvailable=%lld | DisplayLimit=%lld | Source=%s | awaiting Quick Job selection confirmation",
             static_cast<long long>(temporaryCount),
             static_cast<long long>(newLimit),
             source ? source : "unknown"
@@ -4468,6 +4724,7 @@ static void HandleJobStateChange(bool currentOnJob, const char* source)
 
     LogMessage(SPF_LOG_INFO, buffer);
 }
+
 
 // Callback event-driven : SPF appelle cette fonction lorsque les données
 // de mission changent. On ne réagit qu'au changement de on_job.
@@ -5875,6 +6132,7 @@ static void OnUpdate()
     }
 
     ProcessCityProximity();
+    ProcessPendingQuickJobConsumptions();
     ProcessPendingTruckRewards();
     ProcessPendingSkillUpgrades();
 }
@@ -6342,6 +6600,10 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
     g_coreAPI = coreAPI;
 
+    // Track the actual Quick Job selection marker. Generic on_job transitions
+    // must not consume a temporary Quick Job item.
+    RegisterQuickJobSelectionLogCallback(coreAPI);
+
     // ========================================================
     // GAME WORLD API - CITY POSITIONS
     // ========================================================
@@ -6469,6 +6731,13 @@ static void OnActivated(const SPF_Core_API* coreAPI)
 
 static void OnUnload()
 {
+    g_acceptQuickJobLogEvents.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_quickJobEventMutex);
+        g_pendingQuickJobSelections.clear();
+        g_pendingMissionStarts.clear();
+    }
+
     g_gameWorldReady.store(false);
     g_skillBlockWarningArmed.store(false, std::memory_order_release);
     g_lastSkillBlockWarningAtMs.store(0, std::memory_order_release);
@@ -6498,6 +6767,10 @@ static void OnUnload()
     g_truckDataCallback = nullptr;
     g_telemetryHandle = nullptr;
     g_gameWorldAPI = nullptr;
+
+    g_gameLogSubscription = nullptr;
+    g_gameLogContext = nullptr;
+    g_gameLogAPI = nullptr;
 
     g_quickJobsRowHook = nullptr;
     o_QuickJobsRowUpdate = nullptr;
