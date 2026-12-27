@@ -320,6 +320,15 @@ Refer to the YAML configuration template for descriptions, accepted values, and 
 
 ## Architecture
 
+### Source Code Structure
+
+The project source code is organized into two main directories:
+
+- **C++ SPF Plugin:** `SPF plugin/src/main.cpp` contains the main source code of the native ETS2 plugin.
+- **Python APWorld:** `worlds/ets2/` contains the Python source files for the Archipelago world, including items, locations, regions, options, and progression logic.
+
+
+
 The project consists of two complementary components.
 
 ### 1. Archipelago APWorld

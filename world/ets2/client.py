@@ -216,6 +216,11 @@ class ETS2Context(CommonContext):
 
     def __init__(self, server_address: str | None = None, password: str | None = None) -> None:
         super().__init__(server_address, password)
+
+        # Ensure compatibility with CommonClient versions that do not
+        # initialize server_seed_name in CommonContext.__init__.
+        self.server_seed_name: str | None = getattr(self, "server_seed_name", None)
+
         self.bridge = LocalBridge(self)
         self.state_store = DurableStateStore()
         self.session_id: str | None = None
@@ -266,7 +271,7 @@ class ETS2Context(CommonContext):
         await self.send_connect()
 
     def _make_session_identity(self) -> tuple[str, str]:
-        seed = self.server_seed_name or "unknown-seed"
+        seed = getattr(self, "server_seed_name", None) or "unknown-seed"
         team = self.team if self.team is not None else -1
         slot = self.slot if self.slot is not None else -1
         plain = f"{seed}|{team}|{slot}"

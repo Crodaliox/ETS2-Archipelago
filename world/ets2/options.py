@@ -35,7 +35,7 @@ class DeliveryLocationCount(Range):
     display_name = "Number of Delivery Locations"
     range_start = 0
     range_end = 1000
-    default = 2
+    default = 10
 
 
 class DeliveryCitiesGoal(Range):
@@ -43,14 +43,14 @@ class DeliveryCitiesGoal(Range):
 
     display_name = "Delivery Cities Goal"
     range_start = 1
-    range_end = 1000
-    default = 15
+    range_end = 77
+    default = 10
 
 
 class RandomizeDeliveryCitiesGoal(Toggle):
     """Randomize the target-city count from 1 to the configured maximum; target city identities are always seed-randomized."""
-
     display_name = "Randomize Delivery Cities Goal"
+    default = False
 
 
 class DeliveryCityCounting(Choice):

@@ -23,6 +23,6 @@ components.append(
         game_name=GAME_NAME,
         component_type=Type.CLIENT,
         supports_uri=True,
-        description="Connect Euro Truck Simulator 2 to an Archipelago multiworld.",
+        description="Euro Truck Simulator 2 Archipelago Client",
     )
 )
