@@ -8,7 +8,7 @@
 
 cmake_minimum_required(VERSION 4.4)
 
-project(MyPlugin VERSION 0.0.0 LANGUAGES CXX)
+project(ETS2Archipelago VERSION 0.0.0 LANGUAGES CXX)
 if(NOT PROJECT_VERSION_TWEAK)
   set(PROJECT_VERSION_TWEAK 0)
 endif()
@@ -53,7 +53,29 @@ set(RC_COMPANY "Track'n'Truck Devs")
 #  Source files that will be compiled into the plugin DLL.
 #  Add your .cpp files here as needed.
 set(PLUGIN_SOURCES
+    "src/archipelago/ArchipelagoManager.cpp"
+    "src/archipelago/CheckManager.cpp"
+    "src/archipelago/ItemManager.cpp"
+    "src/core/PluginLifecycle.cpp"
+    "src/core/PluginState.cpp"
+    "src/jobs/DeliveryManager.cpp"
+    "src/jobs/JobHooks.cpp"
+    "src/jobs/QuickJobManager.cpp"
     "src/main.cpp"
+    "src/progression/LevelProgression.cpp"
+    "src/progression/SkillHooks.cpp"
+    "src/progression/SkillManager.cpp"
+    "src/telemetry/GameplayEvents.cpp"
+    "src/telemetry/TelemetryManager.cpp"
+    "src/telemetry/TruckEvents.cpp"
+    "src/ui/GameLogManager.cpp"
+    "src/ui/NotificationManager.cpp"
+    "src/utils/Config.cpp"
+    "src/utils/Json.cpp"
+    "src/utils/Logger.cpp"
+    "src/utils/Memory.cpp"
+    "src/world/CityDatabase.cpp"
+    "src/world/CityDiscovery.cpp"
 )
 # ======================================================================
 #  END OF USER CONFIGURABLE SECTION
@@ -66,7 +88,7 @@ add_library(${PLUGIN_NAME} SHARED ${PLUGIN_SOURCES})
 # The SPF API header files are provided in the SPF_API/ subfolder
 # alongside this CMakeLists.txt.
 target_include_directories(${PLUGIN_NAME} PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/SPF_API"
 )
 

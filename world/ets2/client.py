@@ -271,6 +271,12 @@ class ETS2Context(CommonContext):
         self.server_seed_name = None
         await super().connection_closed()
 
+    def make_gui(self):
+        # To rename client name
+        ui_class = super().make_gui()
+        ui_class.base_title = "Archipelago ETS2 Client"
+        return ui_class
+
     def _make_session_identity(self) -> tuple[str, str]:
         # Never use a shared placeholder such as "unknown-seed". Doing so makes
         # every new seed for the same team/slot reuse the same local item cursor

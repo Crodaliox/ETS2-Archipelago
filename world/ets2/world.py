@@ -2,7 +2,7 @@
 
 from worlds.AutoWorld import World
 
-from . import items, locations, regions, rules
+from . import items, locations, regions
 from .cities import BASE_GAME_CITIES
 from .config import GAME_NAME
 from .options import ETS2Options
@@ -66,16 +66,6 @@ class ETS2World(World):
 
     def create_items(self) -> None:
         items.create_items(self)
-
-    def set_rules(self) -> None:
-        rules.set_rules(self)
-        self.multiworld.completion_condition[self.player] = (
-            lambda state: state.has(
-                "Delivery City Completed",
-                self.player,
-                self.delivery_cities_goal,
-            )
-        )
 
     def create_item(self, name: str) -> items.ETS2Item:
         return items.create_item(self, name)
