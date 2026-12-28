@@ -6,7 +6,7 @@
 #include <mutex>
 #include <string>
 
-// Notifications en jeu : les autres threads mettent en file, le thread UI affiche.
+// Game notifications awaiting dispatch; saved with the plugin state. Access must be synchronized with g_uiNotificationMutex.
 using UiNotificationType = decltype(((SPF_Notification_Params*)nullptr)->type);
 
 struct PendingUiNotification

@@ -4,8 +4,6 @@
 #include <cstring>
 #include <utility>
 
-// Normalise les noms retournés par Game World. Certaines versions du jeu
-// renvoient des tokens localisables comme @@dortmund@@ au lieu de Dortmund.
 static void ReplaceAll(std::string& value, const std::string& from, const std::string& to)
 {
     if (from.empty()) return;
@@ -20,21 +18,20 @@ static void ReplaceAll(std::string& value, const std::string& from, const std::s
 std::string NormalizeCityKey(const std::string& value)
 {
     std::string key = value;
+
+    // Remove the localization wrapper used by some game versions.
     if (key.size() >= 4 && key.compare(0, 2, "@@") == 0 &&
         key.compare(key.size() - 2, 2, "@@") == 0)
     {
         key = key.substr(2, key.size() - 4);
     }
 
-    // Unicode UTF-8 -> translittération stable pour les villes accentuées.
+    // Keep German umlauts consistent with their usual transliteration.
     const std::pair<const char*, const char*> replacements[] = {
-        // German umlauts keep their conventional transliteration so that
-        // both "München" and "Muenchen" resolve to the same city key.
         { "\xC3\xA4", "ae" },{ "\xC3\x84", "ae" },
         { "\xC3\xB6", "oe" },{ "\xC3\x96", "oe" },
         { "\xC3\xBC", "ue" },{ "\xC3\x9C", "ue" },
         { "\xC3\x9F", "ss" },
-        // Accented Latin characters used by European city names.
         { "\xC3\xA0", "a" },{ "\xC3\x80", "a" },
         { "\xC3\xA1", "a" },{ "\xC3\x81", "a" },
         { "\xC3\xA2", "a" },{ "\xC3\x82", "a" },
@@ -58,7 +55,6 @@ std::string NormalizeCityKey(const std::string& value)
         { "\xC3\xBA", "u" },{ "\xC3\x9A", "u" },
         { "\xC3\xBB", "u" },{ "\xC3\x9B", "u" },
         { "\xC3\xBD", "y" },{ "\xC3\x9D", "y" },
-        // Polish and Czech/Slovak letters.
         { "\xC4\x85", "a" },{ "\xC4\x84", "a" },
         { "\xC4\x87", "c" },{ "\xC4\x86", "c" },
         { "\xC4\x8D", "c" },{ "\xC4\x8C", "c" },
@@ -75,12 +71,14 @@ std::string NormalizeCityKey(const std::string& value)
         { "\xC5\xAF", "u" },{ "\xC5\xAE", "u" },
         { "\xC5\xA5", "t" },{ "\xC5\xA4", "t" }
     };
+
     for (const auto& pair : replacements)
         ReplaceAll(key, pair.first, pair.second);
 
     std::string normalized;
     normalized.reserve(key.size());
     bool pendingSpace = false;
+
     for (unsigned char ch : key)
     {
         if (ch == '-' || ch == '_' || ch == '/' || ch == '.' || std::isspace(ch))
@@ -88,22 +86,23 @@ std::string NormalizeCityKey(const std::string& value)
             pendingSpace = !normalized.empty();
             continue;
         }
+
         if (pendingSpace)
         {
             normalized.push_back(' ');
             pendingSpace = false;
         }
+
         normalized.push_back(static_cast<char>(std::tolower(ch)));
     }
 
-    // Quelques identifiants internes SCS utilisent une orthographe simplifiée.
+    // SCS sometimes uses shorter internal city names.
     if (normalized == "dusseldorf") normalized = "duesseldorf";
     else if (normalized == "koln") normalized = "koeln";
     else if (normalized == "munchen") normalized = "muenchen";
     else if (normalized == "nurnberg") normalized = "nuernberg";
-    else if (normalized == "osnabruck") normalized = "osnabrueck"; // token SCS @@osnabruck@@ -> Osnabrück
+    else if (normalized == "osnabruck") normalized = "osnabrueck";
     else if (normalized == "zurich") normalized = "zuerich";
-    // Noms internes SCS parfois plus courts que le nom de Location AP.
     else if (normalized == "klagenfurt") normalized = "klagenfurt am worthersee";
     else if (normalized == "frankfurt") normalized = "frankfurt am main";
     else if (normalized == "newcastle") normalized = "newcastle upon tyne";
@@ -112,37 +111,29 @@ std::string NormalizeCityKey(const std::string& value)
     return normalized;
 }
 
-// Some SCS city identifiers use an English or local-language exonym instead
-// of the spelling used by the Archipelago World. The @@token@@ wrapper is
-// removed by NormalizeCityKey, then these aliases map the resulting key back
-// to the canonical World city. The canonical BASE_GAME_CITIES array and its
-// order are deliberately left unchanged because its index is used in AP IDs.
 struct CityNameAlias
 {
     const char* alias;
     const char* canonical;
 };
 
+// SCS city names that differ from the names used by the Archipelago world.
 static constexpr CityNameAlias CITY_NAME_ALIASES[] =
 {
-    // Austria
     { "vienna", "Wien" },
     { "vienne", "Wien" },
     { "viden", "Wien" },
     { "wieden", "Wien" },
-    // Belgium
     { "antwerp", "Antwerpen" },
     { "anvers", "Antwerpen" },
     { "anversa", "Antwerpen" },
     { "brussels", "Brussel" },
     { "bruxelles", "Brussel" },
     { "bruessel", "Brussel" },
-    // Czech Republic
     { "prague", "Praha" },
     { "prag", "Praha" },
     { "praga", "Praha" },
     { "brunn", "Brno" },
-    // France / Germany and German exonyms
     { "francfort", "Frankfurt am Main" },
     { "francoforte", "Frankfurt am Main" },
     { "frankfurt main", "Frankfurt am Main" },
@@ -155,27 +146,21 @@ static constexpr CityNameAlias CITY_NAME_ALIASES[] =
     { "nuernberg", "Nürnberg" },
     { "travemunde", "Travemünde" },
     { "strassburg", "Strasbourg" },
-    // Italy
     { "milan", "Milano" },
     { "mailand", "Milano" },
     { "turin", "Torino" },
     { "venice", "Venezia" },
     { "venise", "Venezia" },
     { "venedig", "Venezia" },
-    // Luxembourg
     { "luxemburg", "Luxembourg" },
-    // Poland
     { "posen", "Poznań" },
     { "breslau", "Wrocław" },
     { "stettin", "Szczecin" },
-    // Slovakia
     { "pressburg", "Bratislava" },
-    // Switzerland
     { "geneva", "Genève" },
     { "genf", "Genève" },
     { "ginevra", "Genève" },
     { "zurigo", "Zürich" },
-    // United Kingdom
     { "edimbourg", "Edinburgh" },
     { "londres", "London" }
 };
@@ -184,15 +169,12 @@ int FindBaseGameCityIndex(const std::string& gameCityName)
 {
     const std::string key = NormalizeCityKey(gameCityName);
 
-    // First pass: exact canonical spelling, including ordinary @@city@@ tokens.
     for (size_t i = 0; i < BASE_GAME_CITY_COUNT; ++i)
     {
         if (NormalizeCityKey(BASE_GAME_CITIES[i]) == key)
             return static_cast<int>(i);
     }
 
-    // Second pass: known SCS/local-language aliases. Resolve the alias to a
-    // canonical World name, then return that city's stable array index.
     for (const auto& alias : CITY_NAME_ALIASES)
     {
         if (NormalizeCityKey(alias.alias) != key)

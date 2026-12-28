@@ -18,8 +18,7 @@
 #include <chrono>
 #include <mutex>
 
-// Le framework appelle ces callbacks lorsque le monde de jeu est chargé
-// ou déchargé. Ils évitent de tenter cheat truck depuis les menus.
+// The world must be loaded before running truck commands.
 void OnGameWorldReady()
 {
     g_gameWorldReady.store(true);
@@ -44,8 +43,7 @@ void OnGameWorldReady()
 void OnWorldUnloaded()
 {
     g_gameWorldReady.store(false);
-    // Ne pas réinitialiser g_apSlotReady : le slot Archipelago reste connecté
-    // lorsqu'on quitte/recharge une sauvegarde ETS2.
+    // g_apSlotReady is kept: the slot stays connected across save reloads.
     g_cityCacheReady = false;
     g_cities.clear();
     g_hasTruckPosition.store(false, std::memory_order_release);
@@ -53,8 +51,8 @@ void OnWorldUnloaded()
     LogMessage(SPF_LOG_INFO, "[AP TRUCK] Game world unloaded; truck command processing paused");
 }
 
-// OnUpdate s'exécute sur le thread du jeu : les calculs de distance et la
-// création des LocationChecks y sont effectués, jamais dans le callback telemetry.
+// Runs on the game thread. Distance checks and LocationChecks happen here,
+// not in the telemetry callback.
 void OnUpdate()
 {
     if (g_gameWorldReady.load() && !g_cityCacheReady)
@@ -93,33 +91,20 @@ void BuildManifest(
 
     api->Defaults_SetLogging(handle, "info", true);
     api->Policy_AddConfigurableSystem(handle, "ui");
-    //api->Defaults_AddWindow(
-    //    handle,
-    //    UI_NOTIFICATION_WINDOW_ID,
-    //    true,   // visible: the invisible draw callback must run every frame
-    //    false,  // interactive: this window is only a notification pump
-    //    0.0f, 0.0f, 1.0f, 1.0f,
-    //    false,
-    //    false
-    //);
 
     api->Defaults_AddWindow(
         handle,
         UI_NOTIFICATION_WINDOW_ID,
-        true,   // Toujours visible par défaut
-        false,  // Non interactive
+        true,   // Visible: the draw callback needs it
+        false,  // Not interactive
         0, 0,   // Position
-        400, 300, // Dimensions
+        400, 300, // Size
         false,
         false
     );
 
     api->Policy_AddRequiredHook(handle, "GameConsole");
 }
-
-// ============================================================
-// PLUGIN LIFECYCLE
-// ============================================================
 
 void OnLoad(const SPF_Load_API* loadAPI)
 {
@@ -132,12 +117,10 @@ void OnLoad(const SPF_Load_API* loadAPI)
 
     LogMessage(SPF_LOG_INFO, "ETS2 Archipelago Telemetry loaded.");
 
-    // Restaurer la dernière progression AP connue avant toute connexion réseau.
+    // Restore the last AP progress before connecting.
     LoadLastPluginSession();
 
-    // Démarrage TCP dès le chargement du plugin SPF.
     LogMessage(SPF_LOG_INFO, "[AP TCP] Starting bridge at plugin load.");
-    // Démarrage de la communication Archipelago.
     StartArchipelagoBridge();
 
     LogMessage(
@@ -157,13 +140,9 @@ void OnActivated(const SPF_Core_API* coreAPI)
 
     g_coreAPI = coreAPI;
 
-    // Track the actual Quick Job selection marker. Generic on_job transitions
-    // must not consume a temporary Quick Job item.
+    // Only the Quick Job selection marker may consume a temporary Quick Job,
+    // not a generic on_job change.
     RegisterQuickJobSelectionLogCallback(coreAPI);
-
-    // ========================================================
-    // GAME WORLD API - CITY POSITIONS
-    // ========================================================
 
     g_gameWorldAPI = coreAPI->gameworld;
     if (!g_gameWorldAPI)
@@ -195,18 +174,17 @@ void OnActivated(const SPF_Core_API* coreAPI)
         "[AP] Waiting for Archipelago items and delivery events."
     );
 
-    // Hook d'affichage Quick Jobs.
+    // Quick Jobs list.
     RegisterQuickJobsRowHook(coreAPI);
 
-    // Hook d'observation de la validation des compétences.
+    // Observes skill confirmation.
     RegisterSkillsApplyRequestHook(coreAPI);
 
-    // Vanilla skill allocation is blocked by both mutation detours.
+    // Block vanilla skill allocation.
     RegisterSkillMutationHooks(coreAPI);
 
-
-    // FUN_1404aecf0 calls this after its old-level/new-level comparison.
-    // The detour preserves vanilla behavior and queues durable AP level checks.
+    // Hooks FUN_1404aecf0 (old/new level comparison) to queue level checks.
+    // Vanilla behavior is unchanged.
     RegisterLevelChangedHook(coreAPI);
 
     RegisterTelemetry(coreAPI);
@@ -229,7 +207,7 @@ void OnUnload()
     g_cities.clear();
     g_hasTruckPosition.store(false, std::memory_order_release);
 
-    // Arrêter et attendre le thread réseau avant de sauvegarder l'état final.
+    // Join the network thread before the final save.
     StopArchipelagoBridge();
 
     if (!SavePluginState())

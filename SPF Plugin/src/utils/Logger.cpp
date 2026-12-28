@@ -12,9 +12,9 @@ std::mutex g_bridgeLogMutex;
 std::deque<PendingBridgeLog> g_pendingBridgeLogs;
 size_t g_droppedBridgeLogCount = 0;
 
-// ------------------------------------------------------------
+
 // LOGGING
-// ------------------------------------------------------------
+
 
 static const char* GetBridgeLogLevelName(SPF_LogLevel level)
 {

@@ -6,7 +6,7 @@
 #include <mutex>
 #include <string>
 
-// File persistante des LocationChecks en attente d'acquittement.
+// Location checks awaiting acknowledgement; saved with the plugin state.
 struct PendingLocationCheck
 {
     std::string eventId;

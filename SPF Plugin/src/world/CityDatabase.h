@@ -3,8 +3,7 @@
 #include <cstddef>
 #include <string>
 
-// Villes du jeu de base. Même ordre que BASE_GAME_CITIES dans worlds/ets2/cities.py :
-// l'index sert à construire les IDs Archipelago.
+// Shared state for the base game cities, persisted across sessions. Access must be synchronized with g_progressMutex.
 inline constexpr const char* BASE_GAME_CITIES[] =
 {
     // Austria

@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-// Découverte des villes par proximité.
+// discovered cities and their proximity information, persisted across sessions. Access must be synchronized with g_progressMutex.
 struct CityProximityInfo
 {
     uint32_t index = 0;

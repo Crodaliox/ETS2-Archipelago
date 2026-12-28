@@ -15,13 +15,8 @@
 #include <cstdio>
 #include <cstring>
 
-// ============================================================
-// TRUCK REWARD ITEM MAPPING
-// ============================================================
-
-// Convention côté client Python : item_kind = "truck_<truck_id>".
-// Les truck_id ci-dessous sont exactement les arguments acceptés par
-// la commande ETS2 "cheat truck <truck_id>".
+// The Python client sends item_kind = "truck_<truck_id>".
+// truck_id is the argument of the "cheat truck <truck_id>" console command.
 struct TruckItemMapping
 {
     const char* itemKind;
@@ -80,9 +75,7 @@ bool IsKnownTruckId(const std::string& truckId)
     return false;
 }
 
-// Return the skill-state index associated with an Archipelago item kind.
-// Array order matches the six objects observed in the skill-screen collection:
-// Long Distance, High Value, Fragile, Just-in-Time, Eco Driving, ADR.
+// Same order as the skill screen. Returns -1 if the item is not a skill.
 static int GetSkillIndexForItemKind(const std::string& itemKind)
 {
     static constexpr const char* SKILL_ITEM_KINDS[] = {
@@ -103,14 +96,8 @@ static int GetSkillIndexForItemKind(const std::string& itemKind)
     return -1;
 }
 
-// ============================================================
-// ARCHIPELAGO RECEIVED ITEMS
-// ============================================================
-
-// Apply one ReceivedItems entry from the Python client.
-//
-// The durable identity is (session_id, index), not a Location ID.
-// The Python client only advances its own cursor after receiving item_ack.
+// Items are identified by (session_id, index), not by Location ID.
+// The Python client only advances its cursor after receiving item_ack.
 bool HandleReceivedItem(
     const std::string& message,
     SOCKET socketHandle
@@ -144,7 +131,7 @@ bool HandleReceivedItem(
             SPF_LOG_ERROR,
             "[AP ITEM] Invalid received_item message (missing session_id or index)"
         );
-        return true; // Keep the TCP connection alive; no ACK is sent.
+        return true; // No ACK, but keep the connection open.
     }
 
     char receivedBuffer[768]{};
@@ -198,12 +185,12 @@ bool HandleReceivedItem(
 
         if (itemIndex < g_nextItemIndex)
         {
-            // Previous application was persisted but its ACK may have been lost.
+            // Already saved; the ACK was probably lost.
             duplicate = true;
         }
         else if (itemIndex > g_nextItemIndex)
         {
-            // Do not ACK a gap: Python will retry and/or request a resync.
+            // Gap in the indexes: no ACK, so Python resends or resyncs.
             outOfOrder = true;
         }
         else
@@ -221,7 +208,7 @@ bool HandleReceivedItem(
                 if (g_temporaryQuickJobsAvailable < MAX_QUICK_JOBS)
                     ++g_temporaryQuickJobsAvailable;
                 else
-                    unsupported = true; // Valid item, but capacity is already capped.
+                    unsupported = true; // Already at the cap.
             }
             else if (itemKind == "permanent_quick_job")
             {
@@ -232,16 +219,15 @@ bool HandleReceivedItem(
             }
             else if (const char* truckId = GetTruckIdForItemKind(itemKind))
             {
-                // L'item est acquis dès que la récompense est durablement
-                // placée dans la file. La commande jeu sera exécutée plus tard,
-                // lorsque le monde est chargé et qu'aucune mission n'est active.
+                // Only queue the truck here. ProcessPendingTruckRewards() delivers it
+                // once the world is loaded and no job is active.
                 g_pendingTruckRewards.emplace_back(truckId);
             }
             else if (itemKind == "delivery_city_completed" ||
                 itemName == "Delivery City Completed")
             {
-                // Internal progression token locked to every Delivery City Location.
-                // Rebuild local progress from the source Location ID on a new PC/profile.
+                // Internal progression token placed on every Delivery City location.
+                // Its source location ID lets us rebuild progress on a new PC or profile.
                 constexpr uint64_t LOCATION_ID_BASE = 0x455453330000ULL;
                 constexpr uint64_t DELIVERY_CITY_REWARD_LOCATION_ID_OFFSET = 0x2000ULL;
                 constexpr uint64_t DELIVERY_CITY_GOAL_LOCATION_ID_OFFSET = 0x3000ULL;
@@ -261,8 +247,7 @@ bool HandleReceivedItem(
                 else if (sourceLocationId >= firstDeliveryCityRewardLocation &&
                     sourceLocationId < firstDeliveryCityRewardLocation + BASE_GAME_CITY_COUNT)
                 {
-                    // Backward compatibility with older seeds where the token
-                    // was directly placed on the visible Delivery City Location.
+                    // Older seeds put the token directly on the Delivery City location.
                     const size_t cityIndex = static_cast<size_t>(
                         sourceLocationId - firstDeliveryCityRewardLocation);
                     canonical = BASE_GAME_CITIES[cityIndex];
@@ -301,26 +286,24 @@ bool HandleReceivedItem(
             }
             else if ((receivedSkillIndex = GetSkillIndexForItemKind(itemKind)) >= 0)
             {
-                // The durable per-skill counter is the desired final rank/count.
-                // Applying it from OnUpdate is idempotent, including after a crash
-                // between modifying ETS2 memory and saving plugin state.
+                // The saved counter is the target rank. OnUpdate applies it, which is safe
+                // to repeat if the game crashed before the state was saved.
                 if (g_skillUpgradeCounts[receivedSkillIndex] < MAX_SKILL_UPGRADES_PER_CATEGORY)
                     ++g_skillUpgradeCounts[receivedSkillIndex];
                 else
-                    unsupported = true; // Category already reached its six upgrades.
+                    unsupported = true; // Already has all six upgrades.
 
                 receivedSkillCount = g_skillUpgradeCounts[receivedSkillIndex];
             }
             else
             {
-                // Unknown item kinds are deliberately ignored but acknowledged,
-                // as required by the bridge protocol, so they do not block later items.
+                // Unknown kinds are still acknowledged so they do not block later items.
                 unsupported = true;
             }
 
             ++g_nextItemIndex;
 
-            // Persist the effect and the ReceivedItems cursor BEFORE sending ACK.
+            // Save before sending the ACK.
             if (!SavePluginStateLocked())
             {
                 g_permanentQuickJobs = previousPermanent;
@@ -365,14 +348,13 @@ bool HandleReceivedItem(
         );
 
         LogMessage(SPF_LOG_ERROR, buffer);
-        return true; // No ACK: Python must retry/resynchronize.
+        return true; // No ACK: Python retries or resyncs.
     }
 
     if (!duplicate)
         SetQuickJobsDisplayLimit(newLimit);
 
-    // Afficher la notification après sauvegarde de l'item,
-    // sans attendre la réussite de l'envoi de item_ack.
+    // Notify as soon as the item is saved, even if sending the ACK fails.
     if (!duplicate && !suppressNotification)
     {
         const std::string displayItemName =
@@ -386,8 +368,7 @@ bool HandleReceivedItem(
         );
     }
 
-    // ACK a duplicate only because the previous application was persisted.
-    // Unknown/capped items are acknowledged as deliberately ignored.
+    // Duplicates and ignored items are acknowledged too.
     char ackMessage[512];
 
     std::snprintf(
@@ -457,36 +438,17 @@ bool HandleReceivedItem(
         LogMessage(unsupported ? SPF_LOG_WARN : SPF_LOG_INFO, skillBuffer);
     }
 
-    //// Show each newly received item only after its effect/cursor was persisted
-    //// and item_ack was successfully sent. Retransmitted duplicates stay silent.
-    //if (!duplicate)
-    //{
-    //    const std::string displayItemName =
-    //        !itemName.empty() ? itemName :
-    //        (!itemKind.empty() ? itemKind : "Archipelago item");
-    //    QueueReceivedItemNotification(
-    //        displayItemName,
-    //        sourcePlayerName,
-    //        sourceLocationName
-    //    );
-    //}
-
     return true;
 }
 
-// ============================================================
-// ARCHIPELAGO - PENDING TRUCK REWARDS
-// ============================================================
-
-// Appelée depuis OnUpdate(), donc depuis la boucle principale SPF/jeu.
-// Le thread TCP ne touche jamais directement à l'API GameConsole.
+// Runs from OnUpdate(). The TCP thread must never call the GameConsole API.
 void ProcessPendingTruckRewards()
 {
     static auto nextAttempt = (std::chrono::steady_clock::time_point::min)();
     static bool cheatEnableRequested = false;
     static bool apiWarningLogged = false;
-    // Non-empty after "cheat truck" has been accepted. Keep the reward queued
-    // until the subsequent profile save command is also accepted.
+    // Set once "cheat truck" is accepted. The reward stays queued until the
+    // save command is accepted too.
     static std::string truckCommandDispatchedFor;
 
     const auto now = std::chrono::steady_clock::now();
@@ -502,8 +464,7 @@ void ProcessPendingTruckRewards()
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
 
-        // An initial gameplay snapshot must exist. Never run truck commands
-        // while a delivery/job is active.
+        // Wait for the first job state, and never run commands during a job.
         if (!g_jobStateInitialized || g_previousOnJob || g_pendingTruckRewards.empty())
         {
             if (g_pendingTruckRewards.empty())
@@ -514,8 +475,7 @@ void ProcessPendingTruckRewards()
         truckId = g_pendingTruckRewards.front();
     }
 
-    // If the pending head changed (for example after a slot/session switch),
-    // discard the previous dispatch stage and start with the new reward.
+    // The head of the queue can change after a session switch.
     if (!truckCommandDispatchedFor.empty() && truckCommandDispatchedFor != truckId)
         truckCommandDispatchedFor.clear();
 
@@ -540,11 +500,10 @@ void ProcessPendingTruckRewards()
 
     apiWarningLogged = false;
 
-    // Stage 1: apply the truck reward. Enabling developer cheats is needed
-    // only for this command, not for the regular save command in stage 2.
+    // Step 1: give the truck. Only this command needs developer cheats.
     if (truckCommandDispatchedFor != truckId)
     {
-        // The command "cheat truck" requires g_developer > 0.
+        // "cheat truck" requires g_developer > 0.
         if (!console->GCon_IsCheatsEnabled())
         {
             if (!cheatEnableRequested)
@@ -589,9 +548,7 @@ void ProcessPendingTruckRewards()
             return;
         }
 
-        // Do not remove the reward yet. The cheat command may have changed the
-        // active truck/profile state, so explicitly save the game before ACKing
-        // completion in the plugin's durable queue.
+        // Keep the reward queued until the game is saved.
         truckCommandDispatchedFor = truckId;
         nextAttempt = now + std::chrono::seconds(2);
 
@@ -606,8 +563,7 @@ void ProcessPendingTruckRewards()
         return;
     }
 
-    // Stage 2: force an ETS2 profile save after the truck command has had time
-    // to execute. The queue remains durable until this command is accepted.
+    // Step 2: save the profile, after giving the command time to run.
     char saveErrorBuffer[512]{};
     const int saveAccepted = console->GCon_ExecuteCommandEx(
         "save",
@@ -630,9 +586,8 @@ void ProcessPendingTruckRewards()
         return;
     }
 
-    // Both commands were accepted. Remove the reward and persist the updated
-    // queue. If the plugin-state write fails, put it back and retry the save;
-    // never silently forget a truck reward.
+    // If the plugin state cannot be saved, requeue the reward and retry
+    // so it is never lost.
     size_t remaining = 0;
     bool removed = false;
     bool pluginStateSaved = false;
@@ -680,6 +635,6 @@ void ProcessPendingTruckRewards()
     }
 
     truckCommandDispatchedFor.clear();
-    // Avoid dispatching multiple rewards in the same frame.
+    // One reward at a time.
     nextAttempt = now + std::chrono::milliseconds(750);
 }

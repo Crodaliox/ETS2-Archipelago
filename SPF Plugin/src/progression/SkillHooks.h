@@ -5,7 +5,7 @@
 #include <atomic>
 #include <cstdint>
 
-// Hooks qui observent l'écran des compétences et bloquent l'attribution vanilla.
+// Hook for SkillsApplyRequest, to intercept the game's update of the player's skills.
 using SkillsApplyRequest_t = void(__fastcall*)(void*, char);
 using SkillNumericChange_t = uint8_t(__fastcall*)(void*, int32_t*, int32_t);
 using SkillFlagToggle_t = uint8_t(__fastcall*)(void*, int32_t*, uint32_t);

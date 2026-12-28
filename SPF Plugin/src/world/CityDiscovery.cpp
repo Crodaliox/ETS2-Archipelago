@@ -179,8 +179,7 @@ void ProcessCityProximity()
         if (city.proximityTriggered || distance > radius)
             continue;
 
-        // Un seul déclenchement local par ville. QueueCityDiscoveryLocationCheck
-        // applique en plus la déduplication persistante par session Archipelago.
+		// only trigger once per session per city
         city.proximityTriggered = true;
 
         if (!city.supportedByWorld)
@@ -226,9 +225,7 @@ void ProcessCityProximity()
     }
 }
 
-// ============================================================
-// CITY DISCOVERY - PROXIMITY -> ARCHIPELAGO LOCATION CHECK
-// ============================================================
+// Queue a location check for the discovered city. This function is called when the player is detected to be within proximity of a city that has not yet been discovered in the current session.
 
 static void QueueCityDiscoveryLocationCheck(const std::string& cityName)
 {
@@ -251,12 +248,11 @@ static void QueueCityDiscoveryLocationCheck(const std::string& cityName)
     if (cityIndex < 0)
         return;
 
-    // Ce nom doit correspondre exactement à cities.py / locations.py.
+    
     const std::string locationName =
         std::string("City Discovered: ") + canonicalCity;
 
-    // Event ID déterministe et propre à cette ville dans le World courant.
-    // L'index suit le même ordre que BASE_GAME_CITIES dans cities.py.
+  
     const std::string eventId =
         "ets2-city-" + std::to_string(cityIndex);
 
@@ -269,8 +265,7 @@ static void QueueCityDiscoveryLocationCheck(const std::string& cityName)
     bool saved = true;
 
     {
-        // Ordre de verrouillage identique à SavePluginStateLocked:
-        // g_progressMutex puis g_locationCheckMutex.
+    
         std::lock_guard<std::mutex> progressLock(g_progressMutex);
 
         const auto inserted = g_discoveredCities.insert(canonicalCity);
@@ -290,8 +285,7 @@ static void QueueCityDiscoveryLocationCheck(const std::string& cityName)
                     });
             }
 
-            // Persiste le marqueur de déduplication et le check en attente
-            // dans la même sauvegarde de session.
+			// Save the plugin state to persist the discovery of this city. This ensures that the discovery is remembered across sessions.
             saved = SavePluginStateLocked();
         }
     }

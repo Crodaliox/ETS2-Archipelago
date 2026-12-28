@@ -4,7 +4,7 @@
 #include <SPF_Hooks_API.h>
 #include <cstdint>
 
-// Hook d'affichage des offres Quick Jobs.
+// Hook for QuickJobsRowUpdate, to intercept the game's update of the quick jobs row in the job selection menu.
 using QuickJobsRowUpdate_t = void(*)(void*, uint64_t);
 
 extern QuickJobsRowUpdate_t o_QuickJobsRowUpdate;

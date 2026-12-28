@@ -22,7 +22,7 @@ SPF_JobConstants g_activeJobConstants{};
 bool g_activeJobConstantsValid = false;
 
 // TELEMETRY - JOB STATE DETECTION
-// ============================================================
+
 
 // Cache changed job constants so the source/destination are still available
 // when SPF emits the one-frame "job.delivered" gameplay event.
@@ -80,8 +80,7 @@ bool RefreshActiveJobConstantsSnapshot()
 }
 
 
-// Callback event-driven : SPF appelle cette fonction lorsque les données
-// de mission changent. On ne réagit qu'au changement de on_job.
+
 static void OnJobData(
     const SPF_JobData* data,
     void* user_data
@@ -94,8 +93,7 @@ static void OnJobData(
     HandleJobStateChange(data->on_job, "telemetry.job_data");
 }
 
-// Petit adaptateur compatible avec un getter Tel_GetJobData qui retourne
-// soit void, soit un statut booléen (selon la version de l'API SPF).
+
 template <typename Getter>
 static bool ReadInitialJobData(
     Getter getter,
@@ -118,9 +116,7 @@ static bool ReadInitialJobData(
     }
 }
 
-// Initialise le précédent état avec un snapshot avant d'écouter les
-// changements. Ainsi, si le plugin démarre pendant une mission déjà active,
-// cette mission ne consomme pas un check reçu après coup.
+
 static bool InitializeJobStateFromTelemetry()
 {
     if (!g_coreAPI ||
@@ -173,9 +169,7 @@ static bool InitializeJobStateFromTelemetry()
 
 void RegisterTelemetry(const SPF_Core_API* coreAPI)
 {
-    // ========================================================
-    // INITIALISATION DE LA TELEMETRIE
-    // ========================================================
+	// Register telemetry callbacks for job state, gameplay events, and truck data.
 
     if (!coreAPI->telemetry)
     {
@@ -192,7 +186,7 @@ void RegisterTelemetry(const SPF_Core_API* coreAPI)
         return;
     }
 
-    // Lire l'état initial avant l'inscription aux mises à jour.
+
     InitializeJobStateFromTelemetry();
 
     g_jobConstantsCallback =

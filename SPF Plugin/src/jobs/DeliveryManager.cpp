@@ -10,11 +10,6 @@
 #include <mutex>
 #include <string>
 
-// ============================================================
-// QUEUE DELIVERY LOCATION CHECK
-// ============================================================
-
-
 void QueueDeliveryLocationCheck()
 {
     uint64_t deliveryNumber = 0;
@@ -28,9 +23,8 @@ void QueueDeliveryLocationCheck()
             !g_activeSessionId.empty() &&
             g_apSlotEverConnected.load(std::memory_order_acquire);
 
-        // Do not attribute deliveries made before this process has authenticated
-        // an Archipelago slot to the previous seed restored from last_session.txt.
-        // Offline deliveries remain supported after a slot has connected once.
+        // Do not credit deliveries to the seed restored from last_session.txt until a
+        // slot has connected. After that, offline deliveries count.
         if (sessionReady)
             deliveryNumber = ++g_deliveryCheckCounter;
     }
@@ -44,11 +38,10 @@ void QueueDeliveryLocationCheck()
         return;
     }
 
-    // Nombre de Locations de livraison autorisées par les options YAML.
+    // Set by the YAML options. Extra deliveries send no check.
     const uint64_t configuredCount =
         g_deliveryLocationCount.load(std::memory_order_relaxed);
 
-    // Les livraisons au-delà de la limite ne génèrent aucun check.
     if (deliveryNumber > configuredCount)
     {
         char buffer[256]{};
@@ -67,7 +60,7 @@ void QueueDeliveryLocationCheck()
         return;
     }
 
-    // Le nom doit correspondre exactement à locations.py.
+    // Must match locations.py exactly.
     const std::string locationName =
         "Delivery " + std::to_string(deliveryNumber);
 
@@ -120,10 +113,6 @@ void QueueDeliveryLocationCheck()
     LogMessage(SPF_LOG_INFO, buffer);
 }
 
-// ============================================================
-// DELIVERY CITY GOAL - FIRST COMPLETED DELIVERY PER CITY
-// ============================================================
-
 static void QueueDeliveryCityLocationCheck(const std::string& cityName)
 {
     const char* canonicalCity = GetCanonicalBaseGameCity(cityName);
@@ -144,8 +133,7 @@ static void QueueDeliveryCityLocationCheck(const std::string& cityName)
     if (cityIndex < 0)
         return;
 
-    // Every supported city keeps its own visible reward Location, even when
-    // it is not one of the randomly selected final-goal target cities.
+    // Every city has its own reward Location, even if it is not a goal city.
     const std::string locationName = std::string("Delivery City: ") + canonicalCity;
     const std::string eventId = "ets2-delivery-city-" + std::to_string(cityIndex);
     const std::string jsonLine =
@@ -250,7 +238,7 @@ static int FindTelemetryCityIndex(const char* cityId, const char* cityName)
         if (index >= 0)
             return index;
 
-        // Some SCS identifiers are qualified (for example "city.luxembourg").
+        // Some SCS IDs are qualified, e.g. "city.luxembourg".
         const size_t separator = id.find_last_of("./\\");
         if (separator != std::string::npos && separator + 1 < id.size())
         {
@@ -298,8 +286,7 @@ void QueueDeliveryCityLocationChecks(const SPF_JobConstants& jobConstants)
             QueueDeliveryCityLocationCheck(BASE_GAME_CITIES[static_cast<size_t>(index)]);
         };
 
-    // Choice values are defined in options.py:
-    // 0 = destination, 1 = both, 2 = source.
+    // From options.py: 0 = destination, 1 = both, 2 = source.
     if (mode == 0 || mode == 1)
     {
         queueField(

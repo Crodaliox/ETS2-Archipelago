@@ -4,6 +4,8 @@
 #include "core/PluginLifecycle.h"
 #include "ui/NotificationManager.h"
 
+// Entry point for the plugin. 
+
 extern "C"
 {
     SPF_PLUGIN_EXPORT bool SPF_GetManifestAPI(SPF_Manifest_API* out_api)

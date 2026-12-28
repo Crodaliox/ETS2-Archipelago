@@ -3,7 +3,7 @@
 #include "core/Platform.h"
 #include <atomic>
 
-// Pont TCP avec le client Python (thread dédié).
+// Bridge TCP with python client
 extern std::atomic<bool> g_bridgeStop;
 extern std::atomic<bool> g_bridgeConnected;
 

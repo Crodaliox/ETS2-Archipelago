@@ -16,18 +16,8 @@ static constexpr const char* QUICK_JOBS_ROW_SIGNATURE =
 QuickJobsRowUpdate_t o_QuickJobsRowUpdate = nullptr;
 SPF_Hook_Handle* g_quickJobsRowHook = nullptr;
 
-// ============================================================
-// QUICK JOBS - ROW UPDATE DETOUR
-//
-// Hook positionné sur FUN_140fc3a90.
-//
-// Objectif :
-// - Lire le nombre réel d'entrées disponibles.
-// - Appliquer temporairement la limite calculée.
-// - Appeler la fonction originale.
-// - Restaurer le compteur original.
-// ============================================================
-
+// Detour of FUN_140fc3a90: lowers the Quick Jobs count while the game builds
+// the list, then restores it.
 static void Detour_QuickJobsRowUpdate(
     void* param1,
     uint64_t param2
@@ -47,7 +37,7 @@ static void Detour_QuickJobsRowUpdate(
 
     const uintptr_t base = reinterpret_cast<uintptr_t>(param1);
 
-    // Compteur d'entrées : param1 + 0x2B0.
+    // Entry count lives at param1 + 0x2B0.
     const uintptr_t countAddress = base + 0x2B0;
 
     int64_t originalCount = -1;
@@ -58,14 +48,12 @@ static void Detour_QuickJobsRowUpdate(
         return;
     }
 
-    // Vérification de cohérence.
     if (originalCount < 0 || originalCount > MAX_QUICK_JOBS)
     {
         o_QuickJobsRowUpdate(param1, param2);
         return;
     }
 
-    // Récupération de la limite dynamique.
     int64_t requestedLimit = g_quickJobsDisplayLimit.load();
 
     if (requestedLimit < 0)
@@ -74,11 +62,10 @@ static void Detour_QuickJobsRowUpdate(
     if (requestedLimit > MAX_QUICK_JOBS)
         requestedLimit = MAX_QUICK_JOBS;
 
-    // Ne jamais afficher plus d'offres que celles générées par le jeu.
+    // Never show more offers than the game generated.
     const int64_t effectiveCount =
         (originalCount < requestedLimit) ? originalCount : requestedLimit;
 
-    // Aucune modification nécessaire.
     if (effectiveCount >= originalCount)
     {
         o_QuickJobsRowUpdate(param1, param2);
@@ -88,13 +75,10 @@ static void Detour_QuickJobsRowUpdate(
     auto* countPointer =
         reinterpret_cast<volatile int64_t*>(countAddress);
 
-    // Application temporaire de la limite.
     *countPointer = effectiveCount;
 
-    // Appel de la fonction originale.
     o_QuickJobsRowUpdate(param1, param2);
 
-    // Restauration du compteur original.
     *countPointer = originalCount;
 
     char buffer[320];
@@ -112,10 +96,6 @@ static void Detour_QuickJobsRowUpdate(
 
     LogMessage(SPF_LOG_INFO, buffer);
 }
-
-// ============================================================
-// QUICK JOBS - HOOK REGISTRATION
-// ============================================================
 
 void RegisterQuickJobsRowHook(const SPF_Core_API* coreAPI)
 {

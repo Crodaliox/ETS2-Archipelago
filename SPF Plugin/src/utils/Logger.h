@@ -7,7 +7,7 @@
 #include <mutex>
 #include <string>
 
-// Log SPF + file d'attente des messages relayés au client Archipelago.
+// Shared state for logging to the Archipelago bridge, persisted across sessions. Access must be synchronized with g_bridgeLogMutex.
 extern SPF_Logger_API* g_loggerAPI;
 extern SPF_Formatting_API* g_formattingAPI;
 extern SPF_Logger_Handle* g_loggerHandle;

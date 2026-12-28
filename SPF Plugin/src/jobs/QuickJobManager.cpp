@@ -17,17 +17,6 @@ static constexpr size_t MAX_PENDING_QUICK_JOB_EVENTS = 16;
 
 std::atomic<int64_t> g_quickJobsDisplayLimit{ 0 };
 
-// ============================================================
-// QUICK JOBS PROGRESSION
-// ============================================================
-
-// Les compteurs de progression sont déclarés dans GLOBAL STATE.
-// Cette section contient les opérations métier associées.
-
-// ============================================================
-// QUICK JOBS DISPLAY LIMIT
-// ============================================================
-
 void SetQuickJobsDisplayLimit(int64_t newLimit)
 {
     if (newLimit < 0)
@@ -55,20 +44,8 @@ void SetQuickJobsDisplayLimit(int64_t newLimit)
     }
 }
 
-// ============================================================
-// PROGRESSION CALCULATION
-// ============================================================
-
-// À appeler avec g_progressMutex verrouillé.
-//
-// IMPORTANT : un déblocage temporaire est consommé uniquement après avoir
-// confirmé une sélection Quick Job ([job selection] dans le GameLog) et le
-// démarrage correspondant de la mission (transition on_job false -> true).
-// Le total représente les accès encore utilisables : permanents + temporaires
-// non encore consommés par une sélection Quick Job confirmée.
-//
-// Exemple : 1 permanent + 1 temporaire disponible = limite 2.
-// Après démarrage du Quick Job confirmé : 1 permanent + 0 temporaire = 1.
+// Caller must hold g_progressMutex.
+// Limit = permanent unlocks + unused temporary ones.
 
 static int64_t CalculateQuickJobsLimitLocked()
 {
@@ -85,15 +62,13 @@ static int64_t CalculateQuickJobsLimitLocked()
     return total;
 }
 
-// Le GameLog callback ne fait qu'enregistrer l'horodatage du marqueur exact
-// émis lors de la sélection d'une offre Quick Job.
+// Only records when the Quick Job selection marker is logged.
 void OnQuickJobGameLogLine(const char* message, void* /*userData*/)
 {
     if (!g_acceptQuickJobLogEvents.load(std::memory_order_acquire) || !message)
         return;
 
-    // Ce marqueur a été observé lors de la sélection d'une offre Quick Job.
-    // Ne pas se baser sur un simple changement de SPF_JobData::on_job.
+    // A change of on_job alone does not identify a Quick Job.
     if (!std::strstr(message, "[job selection]"))
         return;
 
@@ -105,9 +80,8 @@ void OnQuickJobGameLogLine(const char* message, void* /*userData*/)
         g_pendingQuickJobSelections.pop_front();
 }
 
-// Le callback GameLog et la télémétrie peuvent arriver dans un ordre différent.
-// On met donc en file les débuts de mission et les sélections, puis on les
-// associe dans OnUpdate uniquement s'ils sont espacés de cinq secondes au plus.
+// GameLog and telemetry can arrive in either order. Both are queued and matched
+// in OnUpdate if they are at most 5 s apart.
 static void QueueMissionStartForQuickJobMatching()
 {
     const auto now = std::chrono::steady_clock::now();
@@ -163,7 +137,7 @@ void ProcessPendingQuickJobConsumptions()
             }
 
             if (matchedThisSelection)
-                break; // Do not advance an iterator that was just erased.
+                break; // The iterators are now invalid.
         }
     }
 
@@ -212,8 +186,8 @@ void ProcessPendingQuickJobConsumptions()
     LogMessage(SPF_LOG_INFO, buffer);
 }
 
-// Cette fonction observe les changements d'état de mission, mais ne consomme
-// plus de jeton temporaire à elle seule : on_job est commun à plusieurs marchés.
+// Tracks job start and end. Does not consume a temporary Quick Job by itself:
+// on_job is shared by several job markets.
 void HandleJobStateChange(bool currentOnJob, const char* source)
 {
     bool firstState = false;
@@ -227,8 +201,7 @@ void HandleJobStateChange(bool currentOnJob, const char* source)
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
 
-        // Le tout premier état sert uniquement de référence.
-        // Cela évite de traiter une mission déjà active comme une nouvelle sélection.
+        // The first state is only a baseline, so an active job is not seen as new.
         if (!g_jobStateInitialized)
         {
             g_jobStateInitialized = true;

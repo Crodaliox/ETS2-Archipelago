@@ -6,7 +6,7 @@
 #include <deque>
 #include <mutex>
 
-// Limite de Quick Jobs et consommation des accès temporaires.
+// Shared state for quick jobs, persisted across sessions. Access must be synchronized with g_quickJobEventMutex.
 extern std::atomic<int64_t> g_quickJobsDisplayLimit;
 extern std::atomic<bool> g_acceptQuickJobLogEvents;
 extern std::mutex g_quickJobEventMutex;

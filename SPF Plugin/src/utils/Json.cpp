@@ -45,13 +45,9 @@ std::string EscapeJsonString(const std::string& value)
     return escaped;
 }
 
-// ------------------------------------------------------------
-// JSON TYPE EXTRACTION
-// ------------------------------------------------------------
 
-// Le handshake utilise uniquement le champ "type".
-// Il n'est pas nécessaire d'introduire une bibliothèque JSON
-// externe pour cette première étape.
+// JSON TYPE EXTRACTION
+
 
 std::string GetJsonStringField(
     const std::string& json,

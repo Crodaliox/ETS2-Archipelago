@@ -6,9 +6,8 @@
 #include <cstring>
 #include <mutex>
 
-// ============================================================
 // TELEMETRY CALLBACK: GAMEPLAY EVENTS
-// ============================================================
+
 
 void OnGameplayEvent(
     const char* event_id,
@@ -23,7 +22,7 @@ void OnGameplayEvent(
     if (std::strcmp(event_id, "job.delivered") != 0)
         return;
 
-    // Une livraison terminée déclenche le check de livraison habituel.
+	// Queue a location check for the delivery city, and for all required delivery cities if the job constants are available.
     QueueDeliveryLocationCheck();
 
     SPF_JobConstants deliveredJob{};
@@ -37,7 +36,7 @@ void OnGameplayEvent(
         }
     }
 
-    // Fallback au snapshot direct si le callback des constantes n'a pas encore fourni de données.
+    // Fallback to the direct snapshot if the constants callback hasn't provided data yet.
     if (!haveDeliveredJobConstants)
     {
         haveDeliveredJobConstants = RefreshActiveJobConstantsSnapshot();

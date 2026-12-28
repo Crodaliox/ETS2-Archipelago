@@ -8,7 +8,7 @@
 #include <set>
 #include <string>
 
-// État partagé entre les modules et sa persistance par session AP.
+// Shared state for the plugin, persisted across sessions. Access must be synchronized with g_progressMutex.
 extern const SPF_Core_API* g_coreAPI;
 
 // Protégés par g_progressMutex.
@@ -37,8 +37,8 @@ extern std::atomic<bool> g_skillRefreshRequested;
 extern std::atomic<bool> g_deliveryCityGoalCitiesReceived;
 extern std::atomic<bool> g_deliveryCityGoalCompletionPending;
 
-// SavePluginStateLocked : appeler avec g_progressMutex déjà verrouillé.
-// Ordre de verrouillage : g_progressMutex puis g_locationCheckMutex.
+// SavePluginStateLocked : call with g_progressMutex already locked.
+// Locking order : g_progressMutex then g_locationCheckMutex.
 bool SavePluginStateLocked();
 bool SavePluginState();
 bool IsSafeSessionId(const std::string& sessionId);

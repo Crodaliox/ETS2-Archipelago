@@ -10,9 +10,8 @@
 #include <mutex>
 #include <string>
 
-// FUN_1404aed60 (RVA 0x004AED60): called by FUN_1404aecf0 only
-// after the game's calculated level differs from the previous level.
-// RCX = player context, EDX = newly calculated level.
+// FUN_1404aed60 (RVA 0x004AED60), called by FUN_1404aecf0 when the level changes.
+// RCX = player context, EDX = new level.
 static constexpr const char* LEVEL_CHANGED_SIGNATURE =
 "48 89 5C 24 10 "
 "48 89 74 24 18 "
@@ -27,10 +26,6 @@ using LevelChanged_t = void(__fastcall*)(void*, int32_t);
 
 LevelChanged_t o_LevelChanged = nullptr;
 SPF_Hook_Handle* g_levelChangedHook = nullptr;
-
-// ============================================================
-// LEVEL PROGRESSION -> ARCHIPELAGO LOCATION CHECKS
-// ============================================================
 
 static void QueueLevelLocationChecks(int32_t reachedLevel)
 {
@@ -52,8 +47,7 @@ static void QueueLevelLocationChecks(int32_t reachedLevel)
     bool saved = true;
 
     {
-        // Lock order matches SavePluginStateLocked and city discovery:
-        // progress first, then location queue.
+        // Lock order: progress, then location queue (as in SavePluginStateLocked).
         std::lock_guard<std::mutex> progressLock(g_progressMutex);
 
         if (targetLevel <= g_highestLevelCheckQueued)
@@ -86,8 +80,7 @@ static void QueueLevelLocationChecks(int32_t reachedLevel)
             }
         }
 
-        // The high-water mark and all corresponding pending checks are saved
-        // together, so a restart cannot award the same level twice.
+        // Saved together so a restart cannot send the same level twice.
         g_highestLevelCheckQueued = targetLevel;
         saved = SavePluginStateLocked();
     }
@@ -125,15 +118,6 @@ static void QueueLevelLocationChecks(int32_t reachedLevel)
     }
 }
 
-// ============================================================
-// LEVEL PROGRESSION - LEVEL CHANGE CALLBACK DETOUR
-// Target: FUN_1404aed60 (RVA 0x004AED60)
-//
-// FUN_1404aecf0 calculates the old and new levels and calls this function
-// only when they differ. The second argument is the newly calculated level.
-// Keep the original game function intact; the detour queues AP level checks.
-// ============================================================
-
 static void __fastcall Detour_LevelChanged(
     void* playerContext,
     int32_t newLevel
@@ -142,10 +126,10 @@ static void __fastcall Detour_LevelChanged(
     if (!o_LevelChanged)
         return;
 
-    // Preserve all vanilla behavior before updating Archipelago state.
+    // Run the game function first.
     o_LevelChanged(playerContext, newLevel);
 
-    // Enable skill warnings as soon as ETS2 reports a transition into level 1 or higher.
+    // Arm skill warnings once the player reaches level 1 in the game world.
     if (newLevel >= 1 &&
         g_gameWorldReady.load(std::memory_order_acquire))
     {

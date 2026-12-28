@@ -10,20 +10,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-
-// ============================================================
-// ARCHIPELAGO - SKILL UPGRADE RECONCILIATION
-// ============================================================
-// The six objects in group 0 were observed in the skill-screen collection.
-// Their current value is at +0x10, their pending value at +0x14, and vtable
-// method +0x68 commits pending -> current (FUN_140815480).
-//
-// The five first objects are numeric skills. The sixth is ADR: its value is a
-// bitmask and one AP item unlocks the next low-order option bit.
-//
-// The desired counters are saved before item_ack. Reconciliation is therefore
-// idempotent: if ETS2 memory is changed but the process exits before the next
-// plugin save, the same target is safely applied again on the next load.
+// Applies the received skill upgrades to the six objects of group 0:
+// current value at +0x10, pending at +0x14, vtable +0x68 commits it (FUN_140815480).
+// The first five are numeric skills. ADR is a bitmask, one bit per item.
+// Targets are saved before item_ack, so applying them again after a crash is safe.
 void ProcessPendingSkillUpgrades()
 {
     if (!g_skillRefreshRequested.exchange(false, std::memory_order_acq_rel))
@@ -78,7 +68,7 @@ void ProcessPendingSkillUpgrades()
         return;
     }
 
-    // Ghidra: DAT_1430ACAA0 with image base 0x140000000.
+    // Ghidra image base is 0x140000000 (DAT_1430ACAA0).
     constexpr uintptr_t GLOBAL_SKILL_STATE_RVA = 0x030ACAA0;
     constexpr uintptr_t SKILL_GROUP_0_OFFSET = 0x7B8;
     constexpr uintptr_t SKILL_OBJECTS_OFFSET = 0x10;
@@ -108,9 +98,8 @@ void ProcessPendingSkillUpgrades()
         return;
     }
 
-    // Capture the profile's initial values once, before the first AP mutation.
-    // Persist this baseline first so a crash after a skill write cannot cause
-    // the same received item to be added twice on the next launch.
+    // Save the profile's initial values before the first change, so a crash cannot
+    // apply the same item twice.
     if (!baseValuesInitialized)
     {
         uint32_t capturedBaseValues[6]{};
@@ -197,9 +186,7 @@ void ProcessPendingSkillUpgrades()
         const uintptr_t applyAddress =
             *reinterpret_cast<const uintptr_t*>(vtable + SKILL_APPLY_VTABLE_OFFSET);
 
-        // Refuse to call an unexpected vtable target. This confirms that the
-        // plugin is still looking at the function identified in the current
-        // Ghidra analysis instead of an unrelated method after a game update.
+        // Do not call an unexpected target, e.g. after a game update.
         if (applyAddress != expectedApplyAddress || !IsExecutableAddress(applyAddress))
         {
             retryNeeded = true;
@@ -211,8 +198,7 @@ void ProcessPendingSkillUpgrades()
 
         if (skillIndex == 5)
         {
-            // ADR is a six-option bitmask. Starting from the captured profile
-            // mask, each AP item unlocks the next still-locked option.
+            // Each item unlocks the next locked option, starting from the saved mask.
             desiredValue = baseValues[skillIndex];
             uint32_t remainingUnlocks = desiredCount;
             for (uint32_t bit = 0; bit < 6 && remainingUnlocks > 0; ++bit)
@@ -225,16 +211,16 @@ void ProcessPendingSkillUpgrades()
                 }
             }
 
-            // Preserve any additional flags already enabled in the live profile.
+            // Keep options already enabled in the profile.
             desiredValue |= currentValue;
         }
         else
         {
-            // Numeric skill rewards are additive to the saved profile baseline.
+            // Items add to the saved base level.
             desiredValue = (std::min)(6u, baseValues[skillIndex] + desiredCount);
             if (static_cast<int32_t>(currentValue) >= static_cast<int32_t>(desiredValue))
             {
-                // Never reduce an existing vanilla skill level.
+                // Never lower an existing level.
                 continue;
             }
         }
@@ -292,8 +278,7 @@ void ProcessPendingSkillUpgrades()
 
     if (changedAny)
     {
-        // FUN_1404AF020 refreshes the game's cached skill values from the two
-        // global skill groups. It is called by ETS2 after the vanilla Apply UI.
+        // FUN_1404AF020 refreshes the cached skill values, as the game does after Apply.
         const uintptr_t refreshAddress = gameBase + REFRESH_SKILL_SNAPSHOT_RVA;
         static constexpr unsigned char REFRESH_PROLOGUE[] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
 

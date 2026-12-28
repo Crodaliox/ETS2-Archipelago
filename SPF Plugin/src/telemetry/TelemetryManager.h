@@ -5,7 +5,7 @@
 #include <SPF_TelemetryData.h>
 #include <mutex>
 
-// Contexte télémétrie, callbacks SPF et instantané de la mission active.
+// Shared state for telemetry callbacks and job constants. Access must be synchronized with g_jobConstantsMutex.
 extern SPF_Telemetry_Handle* g_telemetryHandle;
 extern SPF_Telemetry_Callback_Handle* g_jobDataCallback;
 extern SPF_Telemetry_Callback_Handle* g_jobConstantsCallback;

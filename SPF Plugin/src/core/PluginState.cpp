@@ -21,54 +21,49 @@
 const SPF_Core_API* g_coreAPI = nullptr;
 
 std::atomic<bool> g_apSlotReady{ false };
-// Distinguish the initial "waiting for a slot" state from a real server
-// disconnection after a successful Archipelago slot connection.
+// Tells "waiting for a slot" apart from a lost server connection.
 std::atomic<bool> g_apSlotEverConnected{ false };
 std::atomic<bool> g_apServerDisconnectedAfterConnection{ false };
 
-// Villes déjà attribuées pour la session Archipelago courante.
-// Protégé par g_progressMutex et sauvegardé dans le fichier de session.
+// Cities already discovered in this AP session.
+// Guarded by g_progressMutex and saved in the session file.
 std::set<std::string> g_discoveredCities;
 
-// Cities in which the player has completed at least one delivery.
-// This is separate from proximity-based city discovery and is persisted per AP session.
+// Cities with at least one completed delivery, saved per session.
+// Separate from proximity discovery.
 std::set<std::string> g_deliveryCities;
-// Exact per-seed set of cities required by the final objective.
-// Protected by g_progressMutex and supplied by Archipelago slot data.
+// Cities required by the goal, from slot data. Guarded by g_progressMutex.
 std::set<std::string> g_requiredDeliveryCities;
 std::atomic<bool> g_deliveryCityGoalCitiesReceived{ false };
 
-// Items Archipelago actuellement appliqués.
-// Ces valeurs sont restaurées depuis le fichier de progression du slot.
+// Restored from the session file.
 int64_t g_permanentQuickJobs = 0;
 int64_t g_temporaryQuickJobsAvailable = 0;
 
-// Récompenses camion reçues d'Archipelago mais pas encore exécutées.
-// Cette file est protégée par g_progressMutex et persistée avec la session.
+// Trucks received but not yet delivered.
+// Guarded by g_progressMutex and saved with the session.
 std::deque<std::string> g_pendingTruckRewards;
 
-// Le monde doit être chargé et aucune mission ne doit être active
-// avant d'envoyer une commande "cheat truck".
+// "cheat truck" needs a loaded world and no active job.
 std::atomic<bool> g_gameWorldReady{ false };
 
-// Etat précédent de SPF_JobData::on_job.
+// Last seen SPF_JobData::on_job.
 bool g_jobStateInitialized = false;
 bool g_previousOnJob = false;
 
-// Synchronise les accès aux compteurs, à la session et à l'index ReceivedItems.
+// Guards the counters, the session and the item index.
 std::mutex g_progressMutex;
 
-// Identité de la session AP active et prochain index attendu.
+// Active AP session and next expected item index.
 std::string g_activeSessionId;
 uint64_t g_nextItemIndex = 0;
 
-// Compteur de livraisons terminées pour la session Archipelago.
+// Completed deliveries in this session.
 uint64_t g_deliveryCheckCounter = 0;
 
 std::atomic<bool> g_deliveryCityGoalCompletionPending{ false };
 
-// Highest level for which a Location check has been queued in this AP session.
-// Protected by g_progressMutex and persisted in the session state file.
+// Highest level already queued as a check. Guarded by g_progressMutex.
 uint64_t g_highestLevelCheckQueued = 0;
 
 static constexpr const char* SKILL_STATE_KEYS[] = {
@@ -80,19 +75,13 @@ static constexpr const char* SKILL_STATE_KEYS[] = {
     "skill_upgrade_adr"
 };
 uint32_t g_skillUpgradeCounts[6]{};
-// Snapshot of the profile's vanilla skill values captured before the first AP
-// upgrade. Keeping it per session makes AP upgrades additive without ever
-// reducing skills that were already present in the profile.
+// Vanilla skill values captured before the first AP upgrade, so upgrades
+// add to existing skills and never lower them.
 uint32_t g_skillBaseValues[6]{};
 bool g_skillBaseValuesInitialized = false;
 std::atomic<bool> g_skillRefreshRequested{ false };
 
-// ============================================================
-// ARCHIPELAGO PERSISTENCE
-// ============================================================
-
-// L'état est stocké hors du dossier du jeu et du dépôt Archipelago.
-// Chaque session/seed possède son propre fichier.
+// State is kept outside the game and Archipelago folders, one file per session.
 static std::filesystem::path GetPluginStateDirectory()
 {
     const char* localAppData = std::getenv("LOCALAPPDATA");
@@ -162,7 +151,7 @@ static bool WriteTextFileAtomically(
                 return false;
         }
 
-        // MoveFileEx remplace aussi le fichier existant sous Windows.
+        // MoveFileEx can overwrite the existing file.
         if (!MoveFileExW(
             temporary.c_str(),
             destination.c_str(),
@@ -182,13 +171,11 @@ static bool WriteTextFileAtomically(
     }
 }
 
-// Appelée avec g_progressMutex déjà verrouillé.
-// Elle prend ensuite g_locationCheckMutex : aucun autre chemin du plugin
-// ne conserve g_locationCheckMutex pendant qu'il demande g_progressMutex.
+// Caller must hold g_progressMutex. This also locks g_locationCheckMutex, so
+// never take g_progressMutex while holding g_locationCheckMutex.
 bool SavePluginStateLocked()
 {
-    // Tant qu'aucun slot AP n'est identifié, il n'y a pas de fichier de session
-    // à mettre à jour. La file reste en mémoire et sera sauvegardée après welcome.
+    // No slot yet: keep everything in memory until welcome.
     if (g_activeSessionId.empty())
         return true;
 
@@ -211,16 +198,13 @@ bool SavePluginStateLocked()
     }
     output << "skill_base_initialized=" << (g_skillBaseValuesInitialized ? 1 : 0) << "\n";
 
-    // Les checks de villes déjà attribués ne doivent pas être renvoyés
-    // après un redémarrage du jeu ou du plugin.
+    // Saved so city checks are not sent again after a restart.
     for (const auto& cityName : g_discoveredCities)
         output << "discovered_city=" << cityName << "\n";
 
     for (const auto& cityName : g_deliveryCities)
         output << "delivery_city=" << cityName << "\n";
 
-    // Les récompenses camion sont protégées par g_progressMutex,
-    // déjà verrouillé par SavePluginStateLocked().
     for (const auto& truckId : g_pendingTruckRewards)
         output << "pending_truck=" << truckId << "\n";
 
@@ -229,8 +213,7 @@ bool SavePluginStateLocked()
 
         for (const auto& check : g_pendingLocationChecks)
         {
-            // Les noms utilisés ici sont les noms de Locations du World de test.
-            // Le séparateur "|" est interdit dans les event IDs et noms de Location.
+            // "|" is the separator, so event IDs and location names must not contain it.
             output << "pending_location="
                 << check.eventId << "|"
                 << check.locationName << "\n";
@@ -316,10 +299,8 @@ bool LoadPluginStateForSession(const std::string& sessionId)
         LogMessage(SPF_LOG_INFO, buffer);
     }
 
-    // Si le plugin s'est connecté à Python avant que le slot AP ne soit
-    // authentifié, des checks ont pu être générés sans session_id. Lors de
-    // la première identification de session, ne pas perdre ce compteur ni
-    // les checks encore en attente.
+    // Checks may have been queued before the first session was known.
+    // Keep them and the related progress.
     if (!stateFileExists && !hadPreviousSession)
     {
         deliveryCounter = runtimeDeliveryCounter;
@@ -390,7 +371,7 @@ bool LoadPluginStateForSession(const std::string& sessionId)
                     skillBaseValues[5] = static_cast<uint32_t>(std::stoull(value));
                 else if (key == "discovered_city")
                 {
-                    // Ne conserver que les villes reconnues par la liste du World.
+                    // Ignore unknown cities.
                     if (const char* canonical = GetCanonicalBaseGameCity(value))
                         discoveredCities.insert(canonical);
                 }
@@ -401,7 +382,7 @@ bool LoadPluginStateForSession(const std::string& sessionId)
                 }
                 else if (key == "pending_truck")
                 {
-                    // Ne charger que des identifiants explicitement autorisés.
+                    // Only load known truck IDs.
                     if (IsKnownTruckId(value))
                         pendingTruckRewards.push_back(value);
                 }
@@ -433,7 +414,7 @@ bool LoadPluginStateForSession(const std::string& sessionId)
             }
             catch (const std::exception&)
             {
-                // Une valeur mal formée est ignorée ; les autres clés restent récupérables.
+                // Skip the malformed value and keep reading.
             }
         }
     }
@@ -468,15 +449,13 @@ bool LoadPluginStateForSession(const std::string& sessionId)
     size_t pendingCount = 0;
 
     {
-        // Même ordre de verrouillage que QueueCityDiscoveryLocationCheck:
-        // progress puis location. Cela évite de perdre un événement de ville
-        // traité par OnUpdate pendant la restauration de la session.
+        // Same lock order as QueueCityDiscoveryLocationCheck (progress, then location),
+        // so no city event is lost while the session is restored.
         std::lock_guard<std::mutex> progressLock(g_progressMutex);
 
         if (!stateFileExists && !hadPreviousSession)
         {
-            // Preserve runtime progress that may have arrived while the new
-            // Archipelago session state was being initialized.
+            // Keep progress made while the new session was loading.
             discoveredCities.insert(
                 g_discoveredCities.begin(),
                 g_discoveredCities.end()
@@ -522,7 +501,7 @@ bool LoadPluginStateForSession(const std::string& sessionId)
 
         if (!stateFileExists && !hadPreviousSession)
         {
-            // Fusionner les checks ajoutés depuis la première copie, sans doublons.
+            // Merge checks queued since the first copy, without duplicates.
             for (const auto& currentCheck : g_pendingLocationChecks)
             {
                 const auto alreadyQueued = std::find_if(

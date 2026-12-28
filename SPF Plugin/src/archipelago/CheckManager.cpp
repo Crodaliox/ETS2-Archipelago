@@ -11,10 +11,6 @@
 std::mutex g_locationCheckMutex;
 std::deque<PendingLocationCheck> g_pendingLocationChecks;
 
-// ============================================================
-// SEND PENDING LOCATION CHECKS
-// ============================================================
-
 bool SendPendingLocationChecks(SOCKET socketHandle)
 {
     std::vector<std::string> messages;
@@ -28,8 +24,7 @@ bool SendPendingLocationChecks(SOCKET socketHandle)
         {
             if (now >= check.nextAttempt)
             {
-                // Éviter les renvois trop fréquents si Python
-                // n'a pas encore répondu.
+                // Throttle resends while waiting for Python to answer.
                 check.nextAttempt =
                     now + std::chrono::seconds(5);
 
@@ -60,8 +55,8 @@ bool SendPendingLocationChecks(SOCKET socketHandle)
         );
     }
 
-    // Keep retrying until Python acknowledges the goal. The event is idempotent:
-    // mark_goal_complete() persists the result and safely accepts repeated requests.
+    // Resend until Python acknowledges. Repeats are safe: mark_goal_complete()
+    // persists the result and accepts duplicates.
     if (g_deliveryCityGoalCompletionPending.load(std::memory_order_acquire))
     {
         static auto nextGoalAttempt =
@@ -92,10 +87,6 @@ bool SendPendingLocationChecks(SOCKET socketHandle)
 
     return true;
 }
-
-// ============================================================
-// LOCATION ACK HANDLING
-// ============================================================
 
 void HandleLocationAck(const std::string& message)
 {

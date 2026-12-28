@@ -70,9 +70,9 @@ bool IsExecutableAddress(uintptr_t address)
         protection == PAGE_EXECUTE_WRITECOPY;
 }
 
-// ============================================================
+
 // MEMORY READING
-// ============================================================
+
 
 bool ReadMemoryInt64(
     const SPF_Hooks_API* hooks,

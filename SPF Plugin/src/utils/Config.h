@@ -6,7 +6,7 @@
 #include <mutex>
 #include <string>
 
-// Constantes globales et options du slot Archipelago.
+// Shared state for plugin configuration, persisted across sessions. Access must be synchronized with g_configMutex.
 inline constexpr int64_t MAX_QUICK_JOBS = 1024;
 
 inline constexpr const char* AP_BRIDGE_HOST = "127.0.0.1";

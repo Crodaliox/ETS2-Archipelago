@@ -42,13 +42,11 @@ static constexpr const char* SKILL_FLAG_TOGGLE_SIGNATURE =
 SkillsApplyRequest_t o_SkillsApplyRequest = nullptr;
 SPF_Hook_Handle* g_skillsApplyRequestHook = nullptr;
 
-// FUN_1408153B0 returns its success/failure flag in AL. The third
-// argument is read from R8D and represents the requested numeric level.
+// FUN_1408153B0: success flag in AL, requested level in R8D.
 using SkillNumericChange_t =
 uint8_t(__fastcall*)(void*, int32_t*, int32_t);
 
-// FUN_140815650 returns its success/failure flag in AL. The third
-// argument is the ADR/flag option index.
+// FUN_140815650: success flag in AL, third argument is the ADR option index.
 using SkillFlagToggle_t =
 uint8_t(__fastcall*)(void*, int32_t*, uint32_t);
 
@@ -68,7 +66,7 @@ static void TraceSkillApplyTargets(void* skillScreen)
     if (!skillScreen)
         return;
 
-    // FUN_14111b530 récupère son fournisseur de compétences à +0x1B8.
+    // Skill provider of FUN_14111b530.
     uintptr_t provider = *reinterpret_cast<uintptr_t*>(
         reinterpret_cast<uintptr_t>(skillScreen) + 0x1B8
         );
@@ -76,14 +74,13 @@ static void TraceSkillApplyTargets(void* skillScreen)
     if (!provider)
         return;
 
-    // Récupération de la vtable du fournisseur.
     uintptr_t providerVtable =
         *reinterpret_cast<uintptr_t*>(provider);
 
     if (!providerVtable)
         return;
 
-    // Fonction virtuelle située à l'offset +0x08.
+    // Virtual function at +0x08 returns the collection.
     auto getCollection =
         *reinterpret_cast<GetSkillCollection_t*>(
             providerVtable + 0x08
@@ -92,7 +89,6 @@ static void TraceSkillApplyTargets(void* skillScreen)
     if (!getCollection)
         return;
 
-    // Récupération de la collection des compétences.
     void* collection = getCollection(
         reinterpret_cast<void*>(provider)
     );
@@ -103,9 +99,8 @@ static void TraceSkillApplyTargets(void* skillScreen)
     uintptr_t collectionAddress =
         reinterpret_cast<uintptr_t>(collection);
 
-    // D'après le désassemblage :
-    // collection + 0x08 = tableau des objets
-    // collection + 0x10 = nombre d'éléments
+    // From the disassembly:
+    // +0x08 = object array, +0x10 = item count
     auto** items = *reinterpret_cast<void***>(
         collectionAddress + 0x08
         );
@@ -142,14 +137,13 @@ static void TraceSkillApplyTargets(void* skillScreen)
         if (!items[i])
             continue;
 
-        // Vtable de l'objet compétence.
         uintptr_t skillVtable =
             *reinterpret_cast<uintptr_t*>(items[i]);
 
         if (!skillVtable)
             continue;
 
-        // Fonction virtuelle à l'offset +0x68.
+        // Virtual function at +0x68.
         uintptr_t target =
             *reinterpret_cast<uintptr_t*>(skillVtable + 0x68);
 
@@ -181,7 +175,7 @@ static void TraceSkillStateGetters()
     const uintptr_t gameBase =
         reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
 
-    // DAT_1430acaa0 - base Ghidra 0x140000000
+    // DAT_1430acaa0 (Ghidra image base 0x140000000)
     constexpr uintptr_t GLOBAL_SKILL_STATE_RVA = 0x030ACAA0;
 
     const uintptr_t globalAddress =
@@ -214,7 +208,7 @@ static void TraceSkillStateGetters()
 
     LogMessage(SPF_LOG_INFO, buffer);
 
-    // Les deux ensembles sont situés dans la structure principale.
+    // Both skill groups are in the main state structure.
     const uintptr_t groupOffsets[] = { 0x7B8, 0x7C0 };
 
     for (int groupIndex = 0; groupIndex < 2; ++groupIndex)
@@ -236,7 +230,7 @@ static void TraceSkillStateGetters()
 
         for (int i = 0; i < 6; ++i)
         {
-            // Les six objets sont espacés de 0x18 octets.
+            // Six objects, 0x18 bytes apart.
             const uintptr_t object =
                 group + 0x10 + (i * 0x18);
 
@@ -252,7 +246,7 @@ static void TraceSkillStateGetters()
                 continue;
             }
 
-            // Méthode virtuelle à l'offset +0x10.
+            // Virtual getter at +0x10.
             const uintptr_t getter =
                 *reinterpret_cast<const uintptr_t*>(vtable + 0x10);
 
@@ -281,12 +275,7 @@ static void TraceSkillStateGetters()
     }
 }
 
-// ============================================================
-// SKILLS - APPLY REQUEST HOOK (OBSERVATION ONLY)
-// Target: FUN_14111b530
-// RVA: 0x0111B530
-// ============================================================
-
+// FUN_14111b530 (RVA 0x0111B530): skill apply request. Observation only.
 static void __fastcall Detour_SkillsApplyRequest(
     void* skillScreen,
     char requestConfirmation)
@@ -309,7 +298,7 @@ static void __fastcall Detour_SkillsApplyRequest(
 
     LogMessage(SPF_LOG_INFO, buffer);
 
-    // Diagnostic uniquement lors de la validation.
+    // Trace only on confirmation.
     if (requestConfirmation == 0)
     {
         TraceSkillApplyTargets(skillScreen);
@@ -320,17 +309,8 @@ static void __fastcall Detour_SkillsApplyRequest(
         o_SkillsApplyRequest(skillScreen, requestConfirmation);
 }
 
-// ============================================================
-// SKILLS - VANILLA ALLOCATION BLOCKING
-//
-// FUN_1408153B0: numeric skill progression.
-// FUN_140815650: ADR / bit-flag skill progression.
-//
-// Both functions return a success flag in AL. Returning 0 without
-// calling the original function rejects the requested change before
-// either the pending skill value or available skill points are changed.
-// ============================================================
-
+// Both allocation detours return 0 (failure) without calling the game, so
+// neither the pending skill nor the available points change.
 static __declspec(noinline) uint8_t __fastcall Detour_SkillNumericChange(
     void* skill,
     int32_t* availablePoints,
@@ -365,8 +345,7 @@ static __declspec(noinline) uint8_t __fastcall Detour_SkillNumericChange(
         LogMessage(SPF_LOG_INFO, buffer);
     }
 
-    // Deliberately do not call o_SkillNumericChange.
-    // The original function writes skill +0x14 and subtracts from *availablePoints.
+    // The original would write skill +0x14 and subtract from *availablePoints.
     return 0;
 }
 
@@ -404,8 +383,7 @@ static __declspec(noinline) uint8_t __fastcall Detour_SkillFlagToggle(
         LogMessage(SPF_LOG_INFO, buffer);
     }
 
-    // Deliberately do not call o_SkillFlagToggle.
-    // The original function changes the pending bitmask and skill-point counter.
+    // The original would change the pending bitmask and the point counter.
     return 0;
 }
 
@@ -470,10 +448,6 @@ void RegisterSkillMutationHooks(const SPF_Core_API* coreAPI)
         return;
     }
 
-    // ========================================================
-    // NUMERIC SKILLS: FUN_1408153B0 (RVA 0x008153B0)
-    // ========================================================
-
     if (!g_skillNumericChangeHook)
     {
         const uintptr_t match =
@@ -515,10 +489,6 @@ void RegisterSkillMutationHooks(const SPF_Core_API* coreAPI)
             "[SKILL BLOCK] Numeric skill hook already registered"
         );
     }
-
-    // ========================================================
-    // ADR / FLAG SKILLS: FUN_140815650 (RVA 0x00815650)
-    // ========================================================
 
     if (!g_skillFlagToggleHook)
     {
@@ -590,7 +560,6 @@ void RegisterSkillsApplyRequestHook(
         return;
     }
 
-    // Vérifier que la signature correspond au début d'une fonction.
     const uintptr_t match =
         hooks->Hook_FindPattern(SKILLS_APPLY_REQUEST_SIGNATURE);
 

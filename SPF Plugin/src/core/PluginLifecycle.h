@@ -3,7 +3,7 @@
 #include <SPF_Plugin.h>
 #include <SPF_Manifest_API.h>
 
-// Points d'entrée du cycle de vie appelés par SPF.
+// entry points for the plugin lifecycle
 void BuildManifest(SPF_Manifest_Builder_Handle* handle, const SPF_Manifest_Builder_API* api);
 void OnLoad(const SPF_Load_API* loadAPI);
 void OnActivated(const SPF_Core_API* coreAPI);

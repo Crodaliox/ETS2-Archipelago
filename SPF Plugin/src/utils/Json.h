@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-// Mini-parseur JSON du protocole JSON Lines.
+// Utility functions for parsing JSON messages received from the Archipelago server.
 std::string EscapeJsonString(const std::string& value);
 std::string GetJsonStringField(const std::string& json, const char* field);
 bool GetJsonStringArrayField(const std::string& json, const char* field, std::vector<std::string>& values);

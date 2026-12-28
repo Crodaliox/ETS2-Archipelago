@@ -25,10 +25,6 @@ static std::thread g_bridgeThread;
 static std::mutex g_bridgeWaitMutex;
 static std::condition_variable g_bridgeWaitCv;
 
-// ------------------------------------------------------------
-// WAIT
-// ------------------------------------------------------------
-
 static void WaitForBridgeRetry()
 {
     std::unique_lock<std::mutex> lock(g_bridgeWaitMutex);
@@ -42,10 +38,6 @@ static void WaitForBridgeRetry()
         }
     );
 }
-
-// ------------------------------------------------------------
-// TCP SEND
-// ------------------------------------------------------------
 
 bool BridgeSendAll(
     SOCKET socketHandle,
@@ -73,8 +65,8 @@ bool BridgeSendAll(
     return sent == length;
 }
 
-// Called only by ArchipelagoBridgeWorker, which owns the connected socket.
-// A failed send puts the current log back at the front for the next connection.
+// Must run on the bridge thread, which owns the socket.
+// If a send fails, the log is requeued for the next connection.
 static bool SendPendingBridgeLogs(SOCKET socketHandle)
 {
     constexpr size_t MAX_LOGS_PER_PUMP = 64;
@@ -132,10 +124,6 @@ static bool SendPendingBridgeLogs(SOCKET socketHandle)
 
     return true;
 }
-
-// ------------------------------------------------------------
-// TCP CONNECTION WORKER
-// ------------------------------------------------------------
 
 static void ArchipelagoBridgeWorker()
 {
@@ -238,7 +226,7 @@ static void ArchipelagoBridgeWorker()
 
         waitingMessageSent = false;
 
-        // Receive timeout: permet un arrêt propre du thread.
+        // Lets recv() return regularly so the thread can stop and flush pending messages.
         DWORD timeoutMs = 1000;
 
         setsockopt(
@@ -253,10 +241,6 @@ static void ArchipelagoBridgeWorker()
             SPF_LOG_INFO,
             "[AP TCP] Connected to Python server"
         );
-
-        // ----------------------------------------------------
-        // HANDSHAKE
-        // ----------------------------------------------------
 
         char helloMessage[128];
 
@@ -287,10 +271,6 @@ static void ArchipelagoBridgeWorker()
             SPF_LOG_INFO,
             "[AP TCP] Hello sent; waiting for welcome"
         );
-
-        // ----------------------------------------------------
-        // RECEIVE LOOP
-        // ----------------------------------------------------
 
         std::string receiveBuffer;
 
@@ -337,7 +317,7 @@ static void ArchipelagoBridgeWorker()
                 received
             );
 
-            // Limite identique au protocole Python.
+            // Same limit as the Python side.
             if (receiveBuffer.size() > 64 * 1024)
             {
                 QueueBridgeLog(
@@ -348,7 +328,7 @@ static void ArchipelagoBridgeWorker()
                 break;
             }
 
-            // JSON Lines : un message par ligne.
+            // One JSON message per line.
             size_t newlinePosition = 0;
 
             while ((newlinePosition = receiveBuffer.find('\n'))
@@ -561,8 +541,7 @@ static void ArchipelagoBridgeWorker()
                     continue;
                 }
 
-                // Les messages inconnus sont ignorés afin de conserver
-                // la compatibilité avec les extensions futures du protocole.
+                // Unknown message types are ignored for forward compatibility.
             }
 
             if (protocolRejected || stopConnection)
@@ -605,10 +584,6 @@ static void ArchipelagoBridgeWorker()
     );
 }
 
-// ------------------------------------------------------------
-// START
-// ------------------------------------------------------------
-
 void StartArchipelagoBridge()
 {
     if (g_bridgeThread.joinable())
@@ -630,10 +605,6 @@ void StartArchipelagoBridge()
         );
     }
 }
-
-// ------------------------------------------------------------
-// STOP
-// ------------------------------------------------------------
 
 void StopArchipelagoBridge()
 {

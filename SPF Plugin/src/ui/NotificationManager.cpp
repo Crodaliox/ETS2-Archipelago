@@ -433,8 +433,7 @@ static void DrawNotificationPump(
 
     if (!handle)
     {
-        // SPF n'a pas créé la notification :
-        // la remettre en tête de file pour ne pas la perdre.
+		// SPF UI failed to create the notification. Requeue it for a retry after a short delay.
         size_t pendingCount = 0;
 
         {
@@ -474,7 +473,7 @@ static void DrawNotificationPump(
     );
     LogMessage(SPF_LOG_INFO, successBuffer);
 
-    // Espacer les notifications pour éviter de saturer l'écran.
+	// Next notification can be dispatched after a short delay, to avoid flooding the SPF UI with too many notifications at once.
     nextNotificationAt =
         now + std::chrono::milliseconds(650);
 }
@@ -514,7 +513,7 @@ void OnRegisterUI(SPF_UI_API* ui)
 
     LogMessage(SPF_LOG_INFO, "[AP UI DEBUG] Draw callback registration requested");
 
-    // S'assurer que la fenêtre de traitement reste visible.
+	// Visibility is controlled by the draw callback; force the window visible to ensure that the draw callback is invoked.
     if (ui->UI_GetWindowHandle && ui->UI_SetVisibility)
     {
         SPF_Window_Handle* window = ui->UI_GetWindowHandle(
