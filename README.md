@@ -1,6 +1,6 @@
 # Euro Truck Simulator 2 – Archipelago
 
-**Current version: Alpha 0.1.0**
+**Current version: Alpha 0.1.1**
 
 This project integrates **Euro Truck Simulator 2 (ETS2)** into [Archipelago](https://archipelago.gg/), the multi-game randomizer platform.
 
@@ -126,7 +126,7 @@ The following components are required to play Euro Truck Simulator 2 with this A
 |---|---|---|
 | Euro Truck Simulator 2 | 1.62 | Target game (Windows x64). |
 | SPF Framework | 1.2.9 | Provides access to game telemetry, Game World data, hooks, and internal game APIs. |
-| ETS2 Archipelago Plugin | Alpha 0.1.0 (latest release) | Native C++ plugin responsible for game integration and progression synchronization. |
+| ETS2 Archipelago Plugin | Alpha 0.1.1 (latest release) | Native C++ plugin responsible for game integration and progression synchronization. |
 | Archipelago | 0.6.7 or later | Provides MultiWorld generation, server, and client functionality. |
 | ETS2 Archipelago APWorld | Corresponding release | Defines the ETS2 world, items, locations, progression rules, and victory conditions. |
 
@@ -408,11 +408,11 @@ The APWorld handles world generation and progression logic, while the SPF-based 
 
 ## Project Status
 
-**Current version: Alpha 0.1.0**
+**Current version: Alpha 0.1.1**
 
 This project is currently in **early alpha development**.
 
-Version `0.1.0` is an initial experimental release. Core integration features are being developed and tested, and some functionalities may be incomplete, subject to change, or contain bugs.
+Version `0.1.1` is an experimental release. Core integration features are being developed and tested, and some functionalities may be incomplete, subject to change, or contain bugs.
 
 Compatibility has been tested with:
 
