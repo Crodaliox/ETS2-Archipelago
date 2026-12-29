@@ -433,6 +433,7 @@ Planned features and improvements include:
 ### Long-Term Plans
 
 - **American Truck Simulator:** Explore the possibility of porting the project to American Truck Simulator (ATS) in the distant future.
+- **Add Hard Mode**: Added the option to lock all Archipelago deliveries for a specific country, and added Archipelago locations to unlock each country.
 
 ## Acknowledgements
 
