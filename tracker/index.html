@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ETS2 Archipelago Tracker</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+  <main class="tracker-layout">
+
+    <section class="tracker-panel">
+
+      <header class="topbar">
+        <h1>ETS2 Archipelago</h1>
+        <div class="connection-indicator" id="header-status" aria-live="polite">
+          <i></i><span>Offline</span>
+        </div>
+      </header>
+
+      <section class="connection-panel" aria-label="Archipelago server connection">
+        <form id="connection-form" autocomplete="off">
+
+          <div class="field field-server">
+            <label for="server-address">Server</label>
+            <input id="server-address" name="server" type="text" placeholder="https://archipelago.gg:38281" spellcheck="false" required>
+          </div>
+
+          <div class="field">
+            <label for="slot-name">Name</label>
+            <input id="slot-name" name="slot" type="text" placeholder="Player name" required>
+          </div>
+
+          <div class="field">
+            <label for="room-password">Password</label>
+            <input id="room-password" name="password" type="password" placeholder="Optional">
+          </div>
+
+          <button class="button" id="connect-button" type="submit">
+            <span>Connect</span>
+          </button>
+
+        </form>
+      </section>
+
+      <section class="goal-section" aria-labelledby="goal-title">
+
+        <div class="section-heading">
+          <h2 id="goal-title">Goal Progress</h2>
+          <span id="session-label"></span>
+        </div>
+
+        <div class="progress-panel">
+
+          <div class="progress-count">
+            <strong id="progress-count">—</strong>
+            <span id="progress-total">/ —</span>
+          </div>
+
+          <div class="progress-info">
+            <div class="progress-track" id="progress-bar"
+                 role="progressbar"
+                 aria-label="Goal progress"
+                 aria-valuemin="0"
+                 aria-valuemax="100"
+                 aria-valuenow="0">
+              <span id="progress-fill"></span>
+            </div>
+
+            <div class="progress-details">
+              <span id="progress-caption">Waiting for connection.</span>
+              <span id="progress-percent">—%</span>
+            </div>
+          </div>
+
+        </div>
+
+        <div class="cities-heading">
+          <h2>Cities</h2>
+        </div>
+
+        <div class="city-groups" id="city-groups" aria-live="polite"></div>
+
+      </section>
+    </section>
+
+    <section class="map-panel" aria-label="Map of Europe">
+
+      <div class="map-viewport">
+        <div id="europe-map" role="application" aria-label="Interactive ETS2 city map"></div>
+      </div>
+
+    </section>
+
+  </main>
+
+  <script src="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js"></script>
+  <script src="cities.js"></script>
+  <script src="city-coordinates.js"></script>
+  <script src="app.js"></script>
+
+</body>
+</html>
