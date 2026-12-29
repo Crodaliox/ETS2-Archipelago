@@ -30,7 +30,7 @@ The SPF plugin monitors ETS2 through SPF telemetry, Game World data, and hooks. 
 | `Delivery City: <City>` | The first completed delivery associated with a supported city. | One check per supported city and Archipelago session. The source/destination counting mode is configurable. |
 | `Level Reached: N` | ETS2 reports that the player has reached a new level. | `level_location_count`: 0–150; default `36`. |
 
-The city-related checks use the **77 supported base-game cities** listed by the World. Map-DLC cities are not included.
+The city-related checks use the **76 supported base-game cities** listed by the World. Map-DLC cities are not included.
 
 Proximity discovery and first-delivery checks are separate: driving near a city can trigger its discovery check, while a delivery triggers its delivery-city check.
 
