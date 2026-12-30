@@ -122,7 +122,7 @@ A web tracker is included with the project to follow the final city goal during 
 
 Connect using the Archipelago server address and your player slot name. A room password can also be entered when needed. The tracker displays the overall goal progress, the list of required cities, and an interactive map of Europe. Cities are marked as completed, pending, or outside the current goal.
 
-The tracker files are available in the [`tracker/`](./tracker/) folder.
+The tracker files are available in the [`tracker/`](./tracker/) folder or in the .zip files named "tracker.zip" in the release.
 
 ## Dependencies & Requirements
 
