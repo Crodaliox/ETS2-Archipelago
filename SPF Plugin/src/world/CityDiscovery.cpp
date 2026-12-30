@@ -27,24 +27,36 @@ static std::string ReadCityName(uint32_t cityIndex)
         return {};
 
     char buffer[256]{};
-    if (g_gameWorldAPI->GW_GetCityNameLocalized)
+
+    // non-localized city name for Archipelago matching.
+    if (g_gameWorldAPI->GW_GetCityName)
     {
-        const int localizedResult = g_gameWorldAPI->GW_GetCityNameLocalized(
+        const int result = g_gameWorldAPI->GW_GetCityName(
             cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
+
         buffer[sizeof(buffer) - 1] = '\0';
-        if (localizedResult >= 0 && buffer[0] != '\0')
+
+        if (result >= 0 && buffer[0] != '\0')
             return std::string(buffer);
     }
 
+    // Fall back to the localized name if necessary.
     std::memset(buffer, 0, sizeof(buffer));
-    const int result = g_gameWorldAPI->GW_GetCityName(
-        cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
-    buffer[sizeof(buffer) - 1] = '\0';
-    if (result >= 0 && buffer[0] != '\0')
-        return std::string(buffer);
+
+    if (g_gameWorldAPI->GW_GetCityNameLocalized)
+    {
+        const int result = g_gameWorldAPI->GW_GetCityNameLocalized(
+            cityIndex, buffer, static_cast<uint32_t>(sizeof(buffer)));
+
+        buffer[sizeof(buffer) - 1] = '\0';
+
+        if (result >= 0 && buffer[0] != '\0')
+            return std::string(buffer);
+    }
 
     char fallback[48]{};
     std::snprintf(fallback, sizeof(fallback), "city_index_%u", cityIndex);
+
     return std::string(fallback);
 }
 

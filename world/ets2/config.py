@@ -44,6 +44,7 @@ ITEM_KIND_BY_NAME = {
     "Skill Upgrade: Just-in-Time Delivery": "skill_just_in_time",
     "Skill Upgrade: Eco Driving": "skill_eco_driving",
     "Skill Upgrade: ADR": "skill_adr",
+    "Delivery City Completed": "delivery_city_completed",
 }
 
 STATE_DIRECTORY_NAME = "ETS2Archipelago"

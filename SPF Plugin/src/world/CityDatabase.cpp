@@ -20,10 +20,27 @@ std::string NormalizeCityKey(const std::string& value)
     std::string key = value;
 
     // Remove the localization wrapper used by some game versions.
-    if (key.size() >= 4 && key.compare(0, 2, "@@") == 0 &&
-        key.compare(key.size() - 2, 2, "@@") == 0)
+    const bool isLocalizationToken =
+        key.size() >= 4 &&
+        key.compare(0, 2, "@@") == 0 &&
+        key.compare(key.size() - 2, 2, "@@") == 0;
+
+    if (isLocalizationToken)
     {
         key = key.substr(2, key.size() - 4);
+
+        // Remove the SCS city localization suffix.
+        constexpr char CITY_SUFFIX[] = "_city";
+        constexpr size_t SUFFIX_LENGTH = sizeof(CITY_SUFFIX) - 1;
+
+        if (key.size() > SUFFIX_LENGTH &&
+            key.compare(
+                key.size() - SUFFIX_LENGTH,
+                SUFFIX_LENGTH,
+                CITY_SUFFIX) == 0)
+        {
+            key.erase(key.size() - SUFFIX_LENGTH);
+        }
     }
 
     // Keep German umlauts consistent with their usual transliteration.

@@ -4,6 +4,8 @@
   const GAME_NAME = "Euro Truck Simulator 2";
   const CLIENT_VERSION = { class: "Version", major: 0, minor: 6, build: 8 };
   const GOAL_LOCATION_PREFIX = "Delivery City Goal: ";
+  const CITY_DISCOVERY_PREFIX = "City Discovered: ";
+  const DELIVERY_CITY_PREFIX = "Delivery City: ";
   const MAP_STYLE_URL = "https://tiles.openfreemap.org/styles/dark";
 
   const state = {
@@ -17,6 +19,11 @@
     manualClose: false,
     slotName: "",
     map: null,
+    mapBounds: null,
+    mapHasBeenFitted: false,
+    mapHasUserInteracted: false,
+    mapResizeObserver: null,
+    mapResizeFrame: 0,
     activeCityPopup: null
   };
 
@@ -88,21 +95,28 @@
   }
 
   function setConnectionState(label, online = false) {
+    if (!el.headerStatus) return;
+
     el.headerStatus.classList.toggle("is-online", online);
-    el.headerStatus.querySelector("span").textContent = label;
+    const statusText = el.headerStatus.querySelector("span");
+    if (statusText) statusText.textContent = label;
   }
 
   function setBusy(busy) {
     state.connecting = busy;
+    if (!el.connectButton) return;
+
     el.connectButton.disabled = busy;
-    el.connectButton.querySelector("span").textContent = busy ? "Connecting…" : "Connect";
+    const buttonText = el.connectButton.querySelector("span");
+    if (buttonText) buttonText.textContent = busy ? "Connecting…" : "Connect";
   }
 
   function clearGoal() {
     state.goalCities.clear();
     state.checkedLocations.clear();
     state.locationIds = {};
-    el.sessionLabel.textContent = "";
+
+    if (el.sessionLabel) el.sessionLabel.textContent = "";
     updateProgress();
     renderCities();
   }
@@ -118,7 +132,9 @@
     state.connected = false;
     setBusy(false);
     setConnectionState("OFFLINE", false);
-    el.connectButton.querySelector("span").textContent = "Connect";
+
+    const buttonText = el.connectButton && el.connectButton.querySelector("span");
+    if (buttonText) buttonText.textContent = "Connect";
 
     if (showMessage) setMessage("Disconnected from the room.");
     clearGoal();
@@ -154,7 +170,7 @@
 
     send({
       cmd: "Connect",
-      password: el.password.value || null,
+      password: el.password ? el.password.value || null : null,
       game: GAME_NAME,
       name: state.slotName,
       uuid: makeUuid(),
@@ -188,9 +204,11 @@
     const playerName = slotInfo && slotInfo.name ? slotInfo.name : state.slotName;
     const seedName = state.roomInfo && state.roomInfo.seed_name ? state.roomInfo.seed_name : "Archipelago room";
 
-    el.sessionLabel.textContent = `${playerName} / ${seedName}`;
+    if (el.sessionLabel) el.sessionLabel.textContent = `${playerName} / ${seedName}`;
     setMessage("Connected. Progress is updating in real time.", "success");
-    el.connectButton.querySelector("span").textContent = "Disconnect";
+
+    const buttonText = el.connectButton && el.connectButton.querySelector("span");
+    if (buttonText) buttonText.textContent = "Disconnect";
 
     updateProgress();
     renderCities();
@@ -257,14 +275,14 @@
 
     let address;
     try {
-      address = makeSocketAddress(el.server.value);
+      address = makeSocketAddress(el.server ? el.server.value : "");
     } catch (error) {
       setMessage(error.message, "error");
       return;
     }
 
     state.manualClose = false;
-    state.slotName = el.slot.value.trim();
+    state.slotName = el.slot ? el.slot.value.trim() : "";
 
     if (!state.slotName) {
       setMessage("Enter your exact slot name.", "error");
@@ -310,7 +328,9 @@
       state.connected = false;
       setBusy(false);
       setConnectionState("OFFLINE", false);
-      el.connectButton.querySelector("span").textContent = "Connect";
+
+      const buttonText = el.connectButton && el.connectButton.querySelector("span");
+      if (buttonText) buttonText.textContent = "Connect";
 
       if (!wasManual && !event.wasClean) {
         setMessage("The connection to the server was interrupted. You can try again.", "error");
@@ -321,18 +341,40 @@
     });
   }
 
+  function getLocationId(locationName) {
+    const rawId = state.locationIds[locationName];
+    if (rawId === undefined || rawId === null) return null;
+
+    const id = Number(rawId);
+    return Number.isSafeInteger(id) ? id : null;
+  }
+
   function cityLocationId(city) {
-    const id = state.locationIds[GOAL_LOCATION_PREFIX + city];
-    return Number.isSafeInteger(Number(id)) ? Number(id) : null;
+    return getLocationId(GOAL_LOCATION_PREFIX + city);
+  }
+
+  function isCityVisited(city) {
+    const visitCheckNames = [
+      CITY_DISCOVERY_PREFIX + city,
+      DELIVERY_CITY_PREFIX + city
+    ];
+
+    return visitCheckNames.some((locationName) => {
+      const locationId = getLocationId(locationName);
+      return locationId !== null && state.checkedLocations.has(locationId);
+    });
   }
 
   function cityStatus(city) {
     const isTarget = state.goalCities.has(city);
-    const id = cityLocationId(city);
-    const isComplete = isTarget && id !== null && state.checkedLocations.has(id);
+    const goalLocationId = cityLocationId(city);
+    const isComplete = isTarget && goalLocationId !== null && state.checkedLocations.has(goalLocationId);
 
     if (isComplete) return "complete";
-    return isTarget ? "pending" : "outside";
+    if (isTarget) return "pending";
+    if (isCityVisited(city)) return "visited";
+
+    return "outside";
   }
 
   function getProgress() {
@@ -350,11 +392,13 @@
     const { completed, total } = getProgress();
     const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
 
-    el.progressCount.textContent = state.goalCities.size ? String(completed) : "—";
-    el.progressTotal.textContent = state.goalCities.size ? `/ ${total}` : "/ —";
-    el.progressPercent.textContent = state.goalCities.size ? `${percent}%` : "—%";
-    el.progressFill.style.width = `${percent}%`;
-    el.progressBar.setAttribute("aria-valuenow", String(percent));
+    if (el.progressCount) el.progressCount.textContent = state.goalCities.size ? String(completed) : "—";
+    if (el.progressTotal) el.progressTotal.textContent = state.goalCities.size ? `/ ${total}` : "/ —";
+    if (el.progressPercent) el.progressPercent.textContent = state.goalCities.size ? `${percent}%` : "—%";
+    if (el.progressFill) el.progressFill.style.width = `${percent}%`;
+    if (el.progressBar) el.progressBar.setAttribute("aria-valuenow", String(percent));
+
+    if (!el.progressCaption) return;
 
     if (!total) {
       el.progressCaption.textContent = "Waiting for connection.";
@@ -394,12 +438,20 @@
       name.textContent = city;
 
       const status = cityStatus(city);
-      name.classList.add(status === "complete" ? "is-complete" : status === "pending" ? "is-pending" : "is-outside");
+      name.classList.add(
+        status === "complete" ? "is-complete" :
+        status === "pending" ? "is-pending" :
+        status === "visited" ? "is-visited" :
+        "is-outside"
+      );
+
       name.title = status === "complete"
-        ? "City completed for the goal"
+        ? "Goal delivery completed"
         : status === "pending"
-          ? "Required city to complete"
-          : "This city is not part of this seed's goal";
+          ? "Required city - delivery still needed"
+          : status === "visited"
+            ? "City visited"
+            : "Not visited and not part of this seed's goal";
 
       list.appendChild(name);
     });
@@ -409,6 +461,8 @@
   }
 
   function renderCities() {
+    if (!el.cityGroups || !Array.isArray(window.ETS2_CITIES)) return;
+
     const query = el.citySearch
       ? el.citySearch.value.trim().toLocaleLowerCase("en")
       : "";
@@ -435,37 +489,47 @@
     renderMap();
   }
 
+  // city-coordinates.js generated by geocode.js stores [latitude, longitude].
+  // GeoJSON / MapLibre requires [longitude, latitude].
+  function toMapCoordinates(rawCoordinates) {
+    if (!Array.isArray(rawCoordinates) || rawCoordinates.length < 2) return null;
+
+    const latitude = Number(rawCoordinates[0]);
+    const longitude = Number(rawCoordinates[1]);
+
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+    if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return null;
+
+    return [longitude, latitude];
+  }
+
   function getCityFeatureCollection() {
     const features = [];
     const missingCoordinates = [];
 
     window.ETS2_CITIES.forEach(({ cities }) => {
       cities.forEach((city) => {
-        const coordinates = window.ETS2_CITY_COORDS[city];
+        const rawCoordinates = window.ETS2_CITY_COORDS && window.ETS2_CITY_COORDS[city];
+        const mapCoordinates = toMapCoordinates(rawCoordinates);
 
-        if (!Array.isArray(coordinates) || coordinates.length !== 2) {
+        if (!mapCoordinates) {
           missingCoordinates.push(city);
           return;
         }
 
-        const [latitude, longitude] = coordinates.map(Number);
-        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-          missingCoordinates.push(city);
-          return;
-        }
-
+        const status = cityStatus(city);
         features.push({
           type: "Feature",
           id: city,
           geometry: {
             type: "Point",
-            coordinates: [longitude, latitude]
+            coordinates: mapCoordinates
           },
           properties: {
             city,
             goal: state.goalCities.has(city),
-            status: cityStatus(city),
-            complete: state.connected && cityStatus(city) === "complete"
+            status,
+            complete: state.connected && status === "complete"
           }
         });
       });
@@ -481,6 +545,63 @@
     return { type: "FeatureCollection", features };
   }
 
+  function fitMapToCities() {
+    if (!state.map || !state.mapBounds || state.mapBounds.isEmpty() || !state.map.isStyleLoaded()) return false;
+
+    const rect = el.map.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return false;
+
+    state.map.resize();
+    const padding = Math.max(24, Math.min(64, Math.round(Math.min(rect.width, rect.height) * 0.06)));
+
+    state.map.fitBounds(state.mapBounds, {
+      padding: {
+        top: padding,
+        right: padding,
+        bottom: padding,
+        left: padding
+      },
+      maxZoom: 5.4,
+      duration: 0
+    });
+
+    state.mapHasBeenFitted = true;
+    return true;
+  }
+
+  function scheduleMapResize() {
+    if (!state.map) return;
+
+    if (state.mapResizeFrame) {
+      cancelAnimationFrame(state.mapResizeFrame);
+    }
+
+    state.mapResizeFrame = requestAnimationFrame(() => {
+      state.mapResizeFrame = 0;
+      if (!state.map) return;
+
+      state.map.resize();
+
+      // Refit while the user has not manually moved or zoomed the map.
+      // This keeps the complete city area framed after a layout/aspect-ratio change.
+      if (!state.mapHasUserInteracted && state.mapBounds) {
+        fitMapToCities();
+      }
+    });
+  }
+
+  function observeMapSize() {
+    if (!el.map) return;
+
+    if (typeof ResizeObserver !== "undefined") {
+      state.mapResizeObserver = new ResizeObserver(scheduleMapResize);
+      state.mapResizeObserver.observe(el.map);
+    }
+
+    window.addEventListener("resize", scheduleMapResize);
+    window.addEventListener("orientationchange", scheduleMapResize);
+  }
+
   function initMap() {
     if (!window.maplibregl || !el.map) {
       setMessage("The map could not be loaded. Check your internet connection.", "error");
@@ -491,6 +612,7 @@
       container: el.map,
       style: MAP_STYLE_URL,
       center: [8.5, 50.5],
+      projection: { type: "mercator" },
       zoom: 4.2,
       minZoom: 3,
       maxZoom: 17,
@@ -507,7 +629,6 @@
 
     state.map.on("load", () => {
       const hiddenBaseLayers = [
-        // Cities, neighborhoods, villages, and administrative areas
         "place_other",
         "place_suburb",
         "place_village",
@@ -515,10 +636,8 @@
         "place_city",
         "place_city_large",
         "place_state",
-        // Road names and numbers
         "highway_name_other",
         "highway_name_motorway",
-        // Roads, paths, one-way markers, and railways
         "road_area_pier",
         "road_pier",
         "highway_path",
@@ -558,7 +677,7 @@
         filter: ["==", ["get", "complete"], true],
         paint: {
           "circle-radius": ["interpolate", ["linear"], ["zoom"], 3, 5, 8, 8, 13, 11],
-          "circle-color": "#15ff00",
+          "circle-color": "#26ff00",
           "circle-opacity": 0.23,
           "circle-blur": 0.8
         }
@@ -571,7 +690,11 @@
         layout: {
           "circle-sort-key": [
             "case",
+            ["==", ["get", "complete"], true],
+            3,
             ["==", ["get", "goal"], true],
+            2,
+            ["==", ["get", "status"], "visited"],
             1,
             0
           ]
@@ -579,23 +702,33 @@
         paint: {
           "circle-radius": [
             "case",
+            ["==", ["get", "complete"], true],
+            8,
             ["==", ["get", "goal"], true],
             7,
             5
           ],
           "circle-color": [
             "case",
+            ["==", ["get", "complete"], true],
+            "#26ff00",
             ["==", ["get", "goal"], true],
             "#fac24b",
-            "#f2f3ed"
+            ["==", ["get", "status"], "visited"],
+            "#ffffff",
+            "#6b6b6b"
           ],
           "circle-stroke-color": [
             "case",
+            ["==", ["get", "complete"], true],
+            "#1dc000",
             ["==", ["get", "goal"], true],
             "#806021",
-            "#29332c"
-          ]
-          // Add circle-stroke-width and circle-opacity here if needed.
+            ["==", ["get", "status"], "visited"],
+            "#d9dedb",
+            "#414a43"
+          ],
+          "circle-stroke-width": 1.5
         }
       });
 
@@ -627,16 +760,17 @@
         }
       });
 
-      const bounds = new maplibregl.LngLatBounds();
-      cityData.features.forEach((feature) => bounds.extend(feature.geometry.coordinates));
+      state.mapBounds = new maplibregl.LngLatBounds();
+      cityData.features.forEach((feature) => state.mapBounds.extend(feature.geometry.coordinates));
+      fitMapToCities();
 
-      if (cityData.features.length) {
-        state.map.fitBounds(bounds, {
-          padding: 48,
-          maxZoom: 5.4,
-          duration: 0
-        });
-      }
+      // Only treat real user gestures as manual map navigation.
+      const markMapAsUserControlled = (event) => {
+        if (event && event.originalEvent) state.mapHasUserInteracted = true;
+      };
+      state.map.on("movestart", markMapAsUserControlled);
+      state.map.on("zoomstart", markMapAsUserControlled);
+      state.map.on("dragstart", () => { state.mapHasUserInteracted = true; });
 
       state.map.on("click", "ets2-city-points", (event) => {
         const feature = event.features && event.features[0];
@@ -674,7 +808,7 @@
       }
     });
 
-    window.addEventListener("resize", () => state.map && state.map.resize());
+    observeMapSize();
   }
 
   function makeCityPopup(city) {
@@ -691,12 +825,17 @@
     const cityState = cityStatus(city);
     const complete = state.connected && cityState === "complete";
     status.textContent = complete
-      ? "City completed"
-      : cityState === "outside"
-        ? "Not part of the goal"
-        : "To complete";
+      ? "Goal delivery completed"
+      : cityState === "pending"
+        ? "Required city - delivery still needed"
+        : cityState === "visited"
+          ? "City visited"
+          : "Not visited and not part of the goal";
 
     if (complete) status.classList.add("is-complete");
+    if (cityState === "pending") status.classList.add("is-pending");
+    if (cityState === "visited") status.classList.add("is-visited");
+    if (cityState === "outside") status.classList.add("is-outside");
     content.appendChild(status);
     return content;
   }
@@ -714,10 +853,12 @@
     }
   }
 
-  el.form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    connect();
-  });
+  if (el.form) {
+    el.form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      connect();
+    });
+  }
 
   if (el.citySearch) {
     el.citySearch.addEventListener("input", renderCities);
