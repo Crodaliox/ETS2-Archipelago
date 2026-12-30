@@ -23,12 +23,12 @@ The integration is designed to work automatically. The SPF plugin and the Archip
 
 The SPF plugin monitors ETS2 through SPF telemetry, Game World data, and hooks. The following events are reported automatically:
 
-| Location pattern | Trigger | Configuration |
-|---|---|---|
-| `Delivery N` | A completed delivery. The counter advances during the Archipelago session. | `delivery_location_count`: 0–1000; default `10`. Locations are numbered from `Delivery 1`. |
+| Location pattern          | Trigger                                                                                     | Configuration                                                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `Delivery N`              | A completed delivery. The counter advances during the Archipelago session.                  | `delivery_location_count`: 0–1000; default `10`. Locations are numbered from `Delivery 1`.                                 |
 | `City Discovered: <City>` | The truck enters the configured horizontal proximity radius around a supported city centre. | `city_discovery_radius`: 100–5000 metres; default `1000`. This is independent of ETS2's own city-discovery flag and popup. |
-| `Delivery City: <City>` | The first completed delivery associated with a supported city. | One check per supported city and Archipelago session. The source/destination counting mode is configurable. |
-| `Level Reached: N` | ETS2 reports that the player has reached a new level. | `level_location_count`: 0–150; default `36`. |
+| `Delivery City: <City>`   | The first completed delivery associated with a supported city.                              | One check per supported city and Archipelago session. The source/destination counting mode is configurable.                |
+| `Level Reached: N`        | ETS2 reports that the player has reached a new level.                                       | `level_location_count`: 0–150; default `36`.                                                                               |
 
 The city-related checks use the **76 supported base-game cities** listed by the World. Map-DLC cities are not included.
 
@@ -104,11 +104,11 @@ The target city identities are randomized for each seed.
 
 `delivery_city_counting` controls which city or cities from a completed delivery count toward the goal:
 
-| Option | Behaviour |
-|---|---|
+| Option        | Behaviour                        |
+| ------------- | -------------------------------- |
 | `destination` | Destination city only (default). |
-| `source` | Source city only. |
-| `both` | Source and destination cities. |
+| `source`      | Source city only.                |
+| `both`        | Source and destination cities.   |
 
 A first delivery in a city always triggers its normal `Delivery City: <City>` reward check.
 
@@ -116,19 +116,27 @@ Only cities selected as final-goal targets also contribute to final-goal progres
 
 If a fixed goal count greater than 77 is configured while randomization is disabled, seed generation fails because the World cannot select that many distinct supported cities.
 
+### Online Tracker
+
+A web tracker is included with the project to follow the final city goal during an Archipelago session.
+
+Connect using the Archipelago server address and your player slot name. A room password can also be entered when needed. The tracker displays the overall goal progress, the list of required cities, and an interactive map of Europe. Cities are marked as completed, pending, or outside the current goal.
+
+The tracker files are available in the [`tracker/`](./tracker/) folder.
+
 ## Dependencies & Requirements
 
 ### Runtime Dependencies
 
 The following components are required to play Euro Truck Simulator 2 with this Archipelago integration:
 
-| Dependency | Version | Purpose |
-|---|---|---|
-| Euro Truck Simulator 2 | 1.62 | Target game (Windows x64). |
-| SPF Framework | 1.2.9 | Provides access to game telemetry, Game World data, hooks, and internal game APIs. |
-| ETS2 Archipelago Plugin | Alpha 0.1.1 (latest release) | Native C++ plugin responsible for game integration and progression synchronization. |
-| Archipelago | 0.6.7 or later | Provides MultiWorld generation, server, and client functionality. |
-| ETS2 Archipelago APWorld | Corresponding release | Defines the ETS2 world, items, locations, progression rules, and victory conditions. |
+| Dependency               | Version                      | Purpose                                                                              |
+| ------------------------ | ---------------------------- | ------------------------------------------------------------------------------------ |
+| Euro Truck Simulator 2   | 1.62                         | Target game (Windows x64).                                                           |
+| SPF Framework            | 1.2.9                        | Provides access to game telemetry, Game World data, hooks, and internal game APIs.   |
+| ETS2 Archipelago Plugin  | Alpha 0.1.1 (latest release) | Native C++ plugin responsible for game integration and progression synchronization.  |
+| Archipelago              | 0.6.7 or later               | Provides MultiWorld generation, server, and client functionality.                    |
+| ETS2 Archipelago APWorld | Corresponding release        | Defines the ETS2 world, items, locations, progression rules, and victory conditions. |
 
 **DLC:** No additional DLC is required. Only base-game content is currently supported.
 
@@ -163,7 +171,7 @@ The integration requires SPF Framework, the ETS2 Archipelago plugin, and the Arc
 
 The ETS2 plugin relies on **SPF Framework v1.2.9** to interact with the game. SPF must be installed before installing the ETS2 Archipelago plugin.
 
-1. Download **SPF Framework v1.2.9** from the [official GitHub releases page](https://github.com/TrackAndTruckDevs/SPF-Framework/releases). 
+1. Download **SPF Framework v1.2.9** from the [official GitHub releases page](https://github.com/TrackAndTruckDevs/SPF-Framework/releases).
 2. Choose one of the following installation methods.
 
 #### Option A: Automatic Installation (Recommended)
@@ -180,14 +188,14 @@ The installer automatically places the required framework files in the correct g
 1. Download `spf-framework_v1.2.9.zip`.
 2. Extract the archive.
 3. Copy the contents directly into your ETS2 plugins directory:
-
-   ```text
+   ```
    [ETS2 Installation Folder]\bin\win_x64\plugins\
+
    ```
 
 After installation, the directory structure should look like this:
 
-```text
+```
 Euro Truck Simulator 2/
 └── bin/
     └── win_x64/
@@ -196,6 +204,7 @@ Euro Truck Simulator 2/
             ├── spfAssets/
             │   └── localization/
             └── spfPlugins/
+
 ```
 
 **Important:** Make sure the files are extracted directly into the `plugins` directory, without creating an additional nested folder.
@@ -216,16 +225,15 @@ The ETS2 Archipelago plugin is a native C++ plugin designed to run through SPF F
 1. Download the ETS2 Archipelago plugin release.
 2. Extract the plugin files.
 3. Navigate to your ETS2 SPF plugins directory:
-
-   ```text
-   [ETS2 Installation Folder]\bin\win_x64\plugins\spfPlugins\
    ```
+   [ETS2 Installation Folder]\bin\win_x64\plugins\spfPlugins\
 
+   ```
 4. Copy the `ETS2Archipelago` plugin folder into this directory. (The folder should contain the plugin DLL and any additional required files.)
 
 The resulting directory structure should look similar to this:
 
-```text
+```
 Euro Truck Simulator 2/
 └── bin/
     └── win_x64/
@@ -239,6 +247,7 @@ Euro Truck Simulator 2/
                     └── ETS2Archipelago.pdb
                     └── config
                     └── logs
+
 ```
 
 **Important:** Do not place the plugin DLL directly inside the main `plugins` directory. It must be inside its own subfolder under `spfPlugins`.
@@ -283,7 +292,7 @@ The ETS2 world provides configurable options through its Archipelago YAML config
 
 Example:
 
-```yaml
+```
 name: ETS2_Template
 game: Euro Truck Simulator 2
 
@@ -322,12 +331,11 @@ Refer to the YAML configuration template for descriptions, accepted values, and 
 
 ### Source Code Structure
 
-The project source code is organized into two main directories:
+The project source code is organized into three main parts:
 
-- **C++ SPF Plugin:** `SPF plugin/src/main.cpp` contains the main source code of the native ETS2 plugin.
+- **C++ SPF Plugin:** `SPF plugin/src/main.cpp` contains the source code of the native ETS2 plugin.
 - **Python APWorld:** `worlds/ets2/` contains the Python source files for the Archipelago world, including items, locations, regions, options, and progression logic.
-
-
+- **Web Tracker:** `tracker/` contains the HTML, CSS, and JavaScript files for the online tracker.
 
 The project consists of two complementary components.
 
@@ -395,14 +403,14 @@ Players can simply drive and progress through the game while the integration han
 
 The project is developed using the following technologies:
 
-| Component | Language / Technology |
-|---|---|
-| Archipelago World | Python |
-| ETS2 Integration Plugin | C++ |
-| Game integration | SPF 1.2.9 |
-| Randomizer framework | Archipelago |
-| Configuration | YAML |
-| Target game | Euro Truck Simulator 2 |
+| Component               | Language / Technology  |
+| ----------------------- | ---------------------- |
+| Archipelago World       | Python                 |
+| ETS2 Integration Plugin | C++                    |
+| Game integration        | SPF 1.2.9              |
+| Randomizer framework    | Archipelago            |
+| Configuration           | YAML                   |
+| Target game             | Euro Truck Simulator 2 |
 
 The APWorld handles world generation and progression logic, while the SPF-based plugin provides the connection to the actual game.
 
@@ -424,7 +432,6 @@ Compatibility has been tested with:
 
 Planned features and improvements include:
 
-- **Tracker:** Develop web visual tracker (with interactive map maybe).
 - **DeathLink:** Add DeathLink support triggered when the player is towed.
 - **Truck Dealership Integration:** Allow truck purchases at dealerships to trigger Archipelago checks and item exchanges.
 - **Trailer Dealership Integration:** Allow trailer purchases at dealerships to trigger Archipelago checks and item exchanges.
