@@ -19,7 +19,7 @@ The integration is designed to work automatically. The SPF plugin and the Archip
 
 ## Features
 
-### Automatic Location Checks
+### Automatic Location Checks and items applied
 
 The SPF plugin monitors ETS2 through SPF telemetry, Game World data, and hooks. The following events are reported automatically:
 
@@ -34,8 +34,6 @@ The city-related checks use the **76 supported base-game cities** listed by the 
 
 Proximity discovery and first-delivery checks are separate: driving near a city can trigger its discovery check, while a delivery triggers its delivery-city check.
 
-### Items Applied Automatically
-
 Items received from Archipelago are handled automatically by the SPF plugin.
 
 #### Quick Job Slots
@@ -46,6 +44,9 @@ Items received from Archipelago are handled automatically by the SPF plugin.
 The plugin limits the number of Quick Job offers displayed to the sum of permanent slots and unused temporary slots.
 
 If no Quick Job item has been received, the display limit is zero.
+
+<img width="1081" height="1028" alt="Screenshot 2026-12-20 161511" src="https://github.com/user-attachments/assets/eca6a1ce-d331-42c2-a5c2-66c6dd0730aa" />
+
 
 #### Trucks
 
@@ -82,6 +83,9 @@ Each category has six upgrades, for a total of **36 skill upgrade items**.
 
 The native plugin blocks vanilla manual skill-point allocation while its skill hooks are active. Skill progression is applied through Archipelago items.
 
+<img width="1829" height="1070" alt="Screenshot 2026-12-27 120233" src="https://github.com/user-attachments/assets/e8569f8d-90d2-4184-9771-8eca07b816cc" />
+
+
 #### Filler Items
 
 Remaining item-pool locations receive either:
@@ -114,13 +118,19 @@ A first delivery in a city always triggers its normal `Delivery City: <City>` re
 
 Only cities selected as final-goal targets also contribute to final-goal progress.
 
-If a fixed goal count greater than 77 is configured while randomization is disabled, seed generation fails because the World cannot select that many distinct supported cities.
+If a fixed goal count greater than 76 is configured while randomization is disabled, seed generation fails because the World cannot select that many distinct supported cities.
+
+<img width="742" height="741" alt="Screenshot 2026-12-27 120648" src="https://github.com/user-attachments/assets/2299765e-a5cc-47b9-a9fa-3488cbdbde96" />
+
 
 ### Online Tracker
 
 A web tracker is included with the project to follow the final city goal during an Archipelago session.
 
 Connect using the Archipelago server address and your player slot name. A room password can also be entered when needed. The tracker displays the overall goal progress, the list of required cities, and an interactive map of Europe. Cities are marked as completed, pending, or outside the current goal.
+
+<img width="1871" height="940" alt="Screenshot 2026-12-30 121401" src="https://github.com/user-attachments/assets/b7e727ae-dcad-4821-8e32-a621dde9814f" />
+
 
 The tracker files are available in the [`tracker/`](./tracker/) folder or in the .zip files named "tracker.zip" in the release.
 
@@ -252,6 +262,9 @@ Euro Truck Simulator 2/
 
 **Important:** Do not place the plugin DLL directly inside the main `plugins` directory. It must be inside its own subfolder under `spfPlugins`.
 
+<img width="1216" height="216" alt="Screenshot 2026-12-30 133857" src="https://github.com/user-attachments/assets/7d2ee931-93bd-4899-abf0-37970e2351ce" />
+
+
 #### Verify Plugin Installation
 
 1. Launch Euro Truck Simulator 2.
@@ -260,15 +273,21 @@ Euro Truck Simulator 2/
 
 Once the plugin is loaded, it is ready to communicate with the Archipelago Client.
 
+<img width="1901" height="1067" alt="Screenshot 2026-12-27 115028" src="https://github.com/user-attachments/assets/937c737e-0f8e-4a01-8aa9-4b9e03616707" />
+You will see a warning message
+
 ### 3. Install the Archipelago APWorld
 
 The APWorld must be installed in your Archipelago installation. It is required to generate ETS2 game worlds and participate in MultiWorld sessions.
 
 1. Obtain the ETS2 Archipelago APWorld file (`.apworld`).
 2. Open the Archipelago Launcher and click the **Install APWorld** button.
+<img width="794" height="621" alt="image" src="https://github.com/user-attachments/assets/c54c6ae8-4c92-4e60-99aa-8ce6be863b72" />
+
 3. Select the downloaded `.apworld` file.
 4. Restart the Archipelago Launcher if it was already running.
 5. Verify that Euro Truck Simulator 2 is available in the game generation options.
+<img width="799" height="281" alt="image" src="https://github.com/user-attachments/assets/84166a3f-611c-44aa-bdb3-0d39f0ca2922" />
 
 ### 4. Generate and Connect
 
@@ -280,9 +299,9 @@ Once all components are installed, you can configure and start your Archipelago 
 4. Launch the Archipelago Client and connect to your MultiWorld session.
 5. Launch Euro Truck Simulator 2 with SPF and the ETS2 Archipelago plugin installed.
 
-Once connected, the SPF plugin and Archipelago Client handle progression tracking, location checks, and item synchronization automatically.
+Once connected, You will see a quick notification saying that you're connected and ready to play and warning message are removed. 
 
-You are now ready to play!
+And now you're good to begin !
 
 ## Configuration
 
