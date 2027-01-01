@@ -1,0 +1,120 @@
+name: ETS2_Template
+game: Euro Truck Simulator 2
+
+Euro Truck Simulator 2:
+
+  # ============================================================
+  # FINAL GOAL
+  # ============================================================
+
+  # Number of different cities where at least one delivery must
+  # be completed to reach the final goal and win the game.
+  #
+  # Range: 1-77
+  # Default: 15
+  #
+  # If Randomize Delivery Cities Goal is enabled, this value
+  # represents the maximum possible number of required cities.
+  #
+  # Examples:
+  #   1  = Complete deliveries in 1 different city.
+  #   15 = Complete deliveries in 15 different cities.
+  delivery_cities_goal: 15
+
+  # Randomize the number of cities required to complete the
+  # final goal.
+  #
+  # default : false
+  #
+  # When enabled, the actual goal is randomly selected between
+  # 1 and Delivery Cities Goal (inclusive).
+  #
+  # The target city identities are always randomized for each seed,
+  # regardless of this option.
+  #
+  # Values:
+  #   false = Use the exact Delivery Cities Goal value.
+  #   true  = Randomize the required number of cities.
+  randomize_delivery_cities_goal: False
+
+  # Determines which cities count towards the final goal after
+  # completing a delivery.
+  #
+  # Default: destination
+  #
+  # Available options:
+  #   destination = Only the delivery destination city counts.
+  #   both        = Both the source and destination cities count.
+  #   source      = Only the cargo pickup city counts.
+  delivery_city_counting: destination
+
+
+  # ============================================================
+  # QUICK JOBS AND ITEM POOL
+  # ============================================================
+
+  # Fill every otherwise-empty Archipelago location with a
+  # Temporary Quick Job instead of Nothing.
+  #
+  # When enabled, locations that would otherwise contain Nothing
+  # are filled with Temporary Quick Job items.
+  #
+  # Values:
+  #   false = Empty locations can contain Nothing.
+  #   true  = Empty locations are filled with Temporary Quick Jobs.
+  #
+  # This does not change the number of permanent Quick Job items.
+  fill_empty_locations_with_temporary_jobs: true
+
+  # Number of Permanent Quick Job items included in the generated
+  # Archipelago item pool.
+  #
+  # Range: 0-20
+  # Default: 5
+  permanent_quick_job_count: 5
+
+
+  # ============================================================
+  # EXPLORATION AND CITY DISCOVERY
+  # ============================================================
+
+  # Radius in meters around a city centre used to detect when
+  # the player has discovered a city in Euro Truck Simulator 2.
+  #
+  # Range: 100-5000 meters
+  # Default: 1000
+  #
+  # A larger radius makes city discovery more forgiving.
+  # A smaller radius requires the player to get closer
+  # to the city center.
+  city_discovery_radius: 1000
+
+
+  # ============================================================
+  # PLAYER LEVEL PROGRESSION
+  # ============================================================
+
+  # Number of player-level progression locations generated
+  # in the Archipelago World.
+  #
+  # Range: 0-150
+  # Default: 36 (For the numbers of skill competences on the game)
+  # Examples:
+  #   0  = No level progression locations.
+  #   36 = Generate 36 level progression locations.
+  level_location_count: 36
+
+
+    # ============================================================
+    # DELIVERY LOCATIONS
+    # ============================================================
+
+    # Number of ordinary delivery completion locations generated
+    # in the Archipelago World.
+    #
+    # Range: 0-1000
+    # Default: 0
+    #
+    # These locations provide checks when the player completes
+    # deliveries in Euro Truck Simulator 2.
+  delivery_location_count: 0
