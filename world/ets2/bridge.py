@@ -141,6 +141,22 @@ class LocalBridge:
             target.write(encoded)
             await target.drain()
 
+    def cancel_pending_items_for_session(self, session_id: str) -> None:
+        """Wake in-flight item sends when the player switches to another local run."""
+        prefix = f"{session_id}:"
+        cancelled = 0
+        for key, waiter in list(self._ack_waiters.items()):
+            if key.startswith(prefix) and not waiter.done():
+                waiter.cancel()
+                cancelled += 1
+
+        if cancelled:
+            logger.info(
+                "[ETS2 BRIDGE] Cancelled %s pending item ACK waiter(s) for inactive run %s",
+                cancelled,
+                session_id,
+            )
+
     async def _handle_connection(
         self,
         reader: asyncio.StreamReader,
@@ -162,7 +178,7 @@ class LocalBridge:
                 if not line:
                     break
                 if len(line) > MAX_MESSAGE_BYTES:
-                    raise ValueError("Incoming bridge message is too large")
+                    raise ValueError("Incoming SPF bridge message is too large")
 
                 try:
                     message = json.loads(line.decode("utf-8"))
@@ -238,7 +254,7 @@ class LocalBridge:
                 logger.info("[ETS2 BRIDGE] ETS2 and Archipelago can now communicate.")
             else:
                 logger.warning("[ETS2 BRIDGE] The ETS2 plugin is connected, but no Archipelago slot is connected.")
-                logger.info("Use /connect host:port to connect to the Archipelago server.")
+                logger.info("Use /connect host:port to connect to your Archipelago server.")
             logger.info("============================================================")
             return
 
@@ -257,8 +273,6 @@ class LocalBridge:
             if log_message != expected_message:
                 return
 
-            # Keep the original warning severity, but replace the technical SPF
-            # message with a clearer user-facing status.
             raw_level = message.get("level", "warning")
             level = raw_level.strip().lower() if isinstance(raw_level, str) else "warning"
             display_message = (
@@ -295,9 +309,7 @@ class LocalBridge:
                 # Only a city selected for this seed also checks its internal
                 # companion Location and awards the Delivery City Completed token.
                 goal_city = DELIVERY_CITY_NAME_BY_REWARD_ID.get(location_id)
-                required_goal_cities = set(
-                    self.context.delivery_cities_goal_cities
-                )
+                required_goal_cities = set(self.context.delivery_cities_goal_cities)
                 goal_location_id = DELIVERY_CITY_GOAL_LOCATION_ID_BY_REWARD_ID.get(location_id)
                 if goal_location_id is not None and goal_city in required_goal_cities:
                     goal_accepted, _ = await self.context.queue_location_check({
@@ -343,7 +355,6 @@ class LocalBridge:
         slot_connected = self.context.is_archipelago_connected
         goal_settings = _delivery_city_goal_settings(self.context)
         if not slot_connected:
-            # Clear the per-seed target city list until a slot is connected again.
             goal_settings["delivery_cities_goal_cities"] = []
 
         await self._send({
@@ -358,28 +369,53 @@ class LocalBridge:
         })
         _log_delivery_city_goal(self.context)
 
-    async def send_item_and_wait(self, payload: dict[str, Any]) -> None:
-        """Send one item reliably; retry after disconnect/timeout until C++ acknowledges it."""
+    async def send_item_and_wait(self, payload: dict[str, Any]) -> bool:
+        """Send one item reliably, stopping retries if its local run is no longer active."""
         session_id = str(payload["session_id"])
         index = int(payload["index"])
         ack_key = f"{session_id}:{index}"
 
         while not self.context.exit_event.is_set():
-            await self.connected.wait()
-            if self.context.exit_event.is_set():
-                return
+            # An in-flight item belongs to the run that queued it. Never retry it
+            # after /ets2run has selected a different run.
+            if self.context.session_id != session_id:
+                return False
+
+            try:
+                # Poll the connection event so a run switch can cancel this
+                # send even while the SPF plugin is disconnected.
+                await asyncio.wait_for(self.connected.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+
+            if self.context.exit_event.is_set() or self.context.session_id != session_id:
+                return False
 
             loop = asyncio.get_running_loop()
             waiter: asyncio.Future[bool] = loop.create_future()
             self._ack_waiters[ack_key] = waiter
 
             try:
+                if self.context.session_id != session_id:
+                    return False
+
                 await self._send(payload)
                 applied = await asyncio.wait_for(asyncio.shield(waiter), timeout=10.0)
+
+                if self.context.session_id != session_id:
+                    return False
                 if not applied:
                     raise RuntimeError(f"SPF plugin rejected item {index}; it will be retried")
-                return
+                return True
+            except asyncio.CancelledError:
+                # Run switches cancel the old session's waiter. Shutdown remains
+                # a normal cancellation; callers will discard the stale queue item.
+                if self.context.session_id != session_id or self.context.exit_event.is_set():
+                    return False
+                raise
             except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+                if self.context.session_id != session_id:
+                    return False
                 logger.warning("Item %s not acknowledged yet (%s); retrying", index, exc)
                 await asyncio.sleep(1.0)
             finally:
@@ -388,3 +424,5 @@ class LocalBridge:
                     self._ack_waiters.pop(ack_key, None)
                 if not waiter.done():
                     waiter.cancel()
+
+        return False

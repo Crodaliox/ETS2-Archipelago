@@ -54,11 +54,12 @@ bool g_previousOnJob = false;
 // Guards the counters, the session and the item index.
 std::mutex g_progressMutex;
 
-// Active AP session and next expected item index.
+// Active SPF persistence identity. The Python client keeps the AP room identity
+// separately and sends a run-specific session ID for every local ETS2 run.
 std::string g_activeSessionId;
 uint64_t g_nextItemIndex = 0;
 
-// Completed deliveries in this session.
+// Completed deliveries in this local run.
 uint64_t g_deliveryCheckCounter = 0;
 
 std::atomic<bool> g_deliveryCityGoalCompletionPending{ false };
@@ -81,7 +82,7 @@ uint32_t g_skillBaseValues[6]{};
 bool g_skillBaseValuesInitialized = false;
 std::atomic<bool> g_skillRefreshRequested{ false };
 
-// State is kept outside the game and Archipelago folders, one file per session.
+// State is kept outside the game and Archipelago folders, one file per local run.
 static std::filesystem::path GetPluginStateDirectory()
 {
     const char* localAppData = std::getenv("LOCALAPPDATA");
@@ -117,6 +118,54 @@ static std::filesystem::path GetPluginStatePath(
 {
     return GetPluginStateDirectory()
         / ("plugin_state_" + sessionId + ".ini");
+}
+
+// The client keeps the original 24-character AP session hash at the start of
+// every SPF ID. Additional local runs are encoded as:
+//     <ap-session-hash>_run_<run-hash>
+// This lets us recognize two local run files belonging to the same AP room.
+static std::string GetArchipelagoRoomIdentity(const std::string& sessionId)
+{
+    static constexpr const char* RUN_SEPARATOR = "_run_";
+    const size_t separator = sessionId.find(RUN_SEPARATOR);
+    if (separator == std::string::npos)
+        return sessionId;
+    return sessionId.substr(0, separator);
+}
+
+static bool BelongsToSameArchipelagoRoom(
+    const std::string& firstSessionId,
+    const std::string& secondSessionId
+)
+{
+    if (firstSessionId.empty() || secondSessionId.empty())
+        return false;
+
+    return GetArchipelagoRoomIdentity(firstSessionId) ==
+        GetArchipelagoRoomIdentity(secondSessionId);
+}
+
+// Merge pending checks without duplicating an event ID. Pending checks are
+// room-wide, unlike skills, deliveries, truck rewards and other run progress.
+static void MergePendingLocationChecks(
+    std::deque<PendingLocationCheck>& destination,
+    const std::deque<PendingLocationCheck>& source
+)
+{
+    for (const auto& sourceCheck : source)
+    {
+        const auto alreadyQueued = std::find_if(
+            destination.begin(),
+            destination.end(),
+            [&sourceCheck](const PendingLocationCheck& check)
+            {
+                return check.eventId == sourceCheck.eventId;
+            }
+        );
+
+        if (alreadyQueued == destination.end())
+            destination.push_back(sourceCheck);
+    }
 }
 
 static bool WriteTextFileAtomically(
@@ -198,7 +247,7 @@ bool SavePluginStateLocked()
     }
     output << "skill_base_initialized=" << (g_skillBaseValuesInitialized ? 1 : 0) << "\n";
 
-    // Saved so city checks are not sent again after a restart.
+    // Saved so city checks are not sent again after a restart of this run.
     for (const auto& cityName : g_discoveredCities)
         output << "discovered_city=" << cityName << "\n";
 
@@ -243,11 +292,13 @@ bool LoadPluginStateForSession(const std::string& sessionId)
         return false;
 
     bool hadPreviousSession = false;
+    bool sameArchipelagoRoom = false;
     std::string previousSessionId;
     uint64_t runtimeDeliveryCounter = 0;
     uint64_t runtimeHighestLevelCheckQueued = 0;
     std::set<std::string> runtimeDiscoveredCities;
     std::set<std::string> runtimeDeliveryCities;
+    std::deque<PendingLocationCheck> runtimePendingChecks;
 
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
@@ -257,10 +308,36 @@ bool LoadPluginStateForSession(const std::string& sessionId)
 
         hadPreviousSession = !g_activeSessionId.empty();
         previousSessionId = g_activeSessionId;
+
+        // Persist the currently active run before replacing the in-memory state.
+        // Item and location paths normally save immediately, but this also
+        // protects state when switching runs while an update is in progress.
+        if (hadPreviousSession && !SavePluginStateLocked())
+        {
+            LogMessage(
+                SPF_LOG_ERROR,
+                "[AP STATE] Could not save the active run before switching state"
+            );
+            return false;
+        }
+
+        sameArchipelagoRoom = BelongsToSameArchipelagoRoom(
+            previousSessionId,
+            sessionId
+        );
+
         runtimeDeliveryCounter = g_deliveryCheckCounter;
         runtimeHighestLevelCheckQueued = g_highestLevelCheckQueued;
         runtimeDiscoveredCities = g_discoveredCities;
         runtimeDeliveryCities = g_deliveryCities;
+
+        // Lock order is progress then location everywhere in this module.
+        // Snapshot old pending checks so they can be transferred to another
+        // run of the same AP room without carrying any other local progress.
+        {
+            std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
+            runtimePendingChecks = g_pendingLocationChecks;
+        }
     }
 
     uint64_t nextItemIndex = 0;
@@ -286,30 +363,29 @@ bool LoadPluginStateForSession(const std::string& sessionId)
         return false;
 
     {
-        char buffer[640]{};
+        char buffer[704]{};
         std::snprintf(
             buffer,
             sizeof(buffer),
-            "[AP STATE] Switching session | previous=%s | requested=%s | previousSessionLoaded=%s | stateFileExists=%s",
+            "[AP STATE] Switching run state | previous=%s | requested=%s | previousSessionLoaded=%s | sameArchipelagoRoom=%s | stateFileExists=%s",
             previousSessionId.empty() ? "none" : previousSessionId.c_str(),
             sessionId.c_str(),
             hadPreviousSession ? "yes" : "no",
+            sameArchipelagoRoom ? "yes" : "no",
             stateFileExists ? "yes" : "no"
         );
         LogMessage(SPF_LOG_INFO, buffer);
     }
 
     // Checks may have been queued before the first session was known.
-    // Keep them and the related progress.
+    // Preserve the original behavior for the first-ever session load.
     if (!stateFileExists && !hadPreviousSession)
     {
         deliveryCounter = runtimeDeliveryCounter;
         highestLevelCheckQueued = runtimeHighestLevelCheckQueued;
         discoveredCities = runtimeDiscoveredCities;
         deliveryCities = runtimeDeliveryCities;
-
-        std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
-        pendingChecks = g_pendingLocationChecks;
+        pendingChecks = runtimePendingChecks;
     }
 
     std::string storedSessionId;
@@ -450,12 +526,12 @@ bool LoadPluginStateForSession(const std::string& sessionId)
 
     {
         // Same lock order as QueueCityDiscoveryLocationCheck (progress, then location),
-        // so no city event is lost while the session is restored.
+        // so no city event is lost while the run-specific state is restored.
         std::lock_guard<std::mutex> progressLock(g_progressMutex);
 
         if (!stateFileExists && !hadPreviousSession)
         {
-            // Keep progress made while the new session was loading.
+            // Keep progress made while the first session was loading.
             discoveredCities.insert(
                 g_discoveredCities.begin(),
                 g_discoveredCities.end()
@@ -499,23 +575,19 @@ bool LoadPluginStateForSession(const std::string& sessionId)
 
         std::lock_guard<std::mutex> locationLock(g_locationCheckMutex);
 
+        // Pending checks are the only C++ progress that must cross from one
+        // local run file to another inside the same Archipelago room.
+        if (sameArchipelagoRoom)
+            MergePendingLocationChecks(pendingChecks, runtimePendingChecks);
+
+        // Also include any checks queued while the file was being read.
         if (!stateFileExists && !hadPreviousSession)
         {
-            // Merge checks queued since the first copy, without duplicates.
-            for (const auto& currentCheck : g_pendingLocationChecks)
-            {
-                const auto alreadyQueued = std::find_if(
-                    pendingChecks.begin(),
-                    pendingChecks.end(),
-                    [&currentCheck](const PendingLocationCheck& check)
-                    {
-                        return check.eventId == currentCheck.eventId;
-                    }
-                );
-
-                if (alreadyQueued == pendingChecks.end())
-                    pendingChecks.push_back(currentCheck);
-            }
+            MergePendingLocationChecks(pendingChecks, g_pendingLocationChecks);
+        }
+        else if (sameArchipelagoRoom)
+        {
+            MergePendingLocationChecks(pendingChecks, g_pendingLocationChecks);
         }
 
         g_pendingLocationChecks = std::move(pendingChecks);
@@ -537,15 +609,27 @@ bool LoadPluginStateForSession(const std::string& sessionId)
             )
     );
 
-    char buffer[640];
+    // Persist the newly selected run immediately. This updates last_session.txt
+    // even when the new run has not received an item or completed a delivery yet.
+    if (!SavePluginState())
+    {
+        LogMessage(
+            SPF_LOG_ERROR,
+            "[AP STATE] Failed to persist the newly restored run state"
+        );
+        return false;
+    }
+
+    char buffer[704];
 
     std::snprintf(
         buffer,
         sizeof(buffer),
-        "[AP STATE] Session restored | session=%s | previous=%s | file=%s | nextItemIndex=%llu | permanent=%lld | temporary=%lld | deliveryCounter=%llu | highestLevelCheck=%llu | pendingChecks=%llu",
+        "[AP STATE] Run state restored | session=%s | previous=%s | file=%s | sameArchipelagoRoom=%s | nextItemIndex=%llu | permanent=%lld | temporary=%lld | deliveryCounter=%llu | highestLevelCheck=%llu | pendingChecks=%llu",
         sessionId.c_str(),
         previousSessionId.empty() ? "none" : previousSessionId.c_str(),
         stateFileExists ? "existing" : "new",
+        sameArchipelagoRoom ? "yes" : "no",
         static_cast<unsigned long long>(nextItemIndex),
         static_cast<long long>(permanentQuickJobs),
         static_cast<long long>(temporaryQuickJobs),

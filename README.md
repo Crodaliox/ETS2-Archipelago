@@ -36,6 +36,8 @@ Proximity discovery and first-delivery checks are separate: driving near a city 
 
 Items received from Archipelago are handled automatically by the SPF plugin.
 
+
+
 #### Quick Job Slots
 
 - **Temporary Quick Job** — Adds one temporary Quick Job slot. One available temporary slot is consumed when a new mission starts.
@@ -428,6 +430,28 @@ Once the plugin is installed and connected to an Archipelago session, progressio
 
 Players can simply drive and progress through the game while the integration handles communication with Archipelago.
 
+#### Multiple ETS2 Saves
+
+You can use multiple ETS2 saves with the same Archipelago slot. Each save has its own **run**, which keeps its local game progression separate from the other saves.
+
+The existing `default` run preserves the progress from saves used before this feature was added. To create a run for another save, first load that ETS2 profile, then enter the following command in the Archipelago Client:
+
+```text
+/ets2run new "My New Save"
+```
+
+The client creates and activates a new run. Use these commands to manage your runs:
+
+| Command | Description |
+| ------- | ----------- |
+| `/ets2run` | Lists all available runs and shows the active one. |
+| `/ets2run new "Save name"` | Creates and activates a new run for the currently loaded ETS2 save. |
+| `/ets2run use <run_id>` | Switches to an existing run. Use the ID shown by `/ets2run`. |
+
+When returning to a save, load its ETS2 profile first, then select the matching run with `/ets2run use <run_id>`.
+
+Each run stores its own local progression, including skill upgrades, Quick Job slots, truck rewards, delivery counters, and city progress. The Archipelago session remains shared between all runs: items already received in the session are applied to a newly created run, while location checks and final-goal progress remain shared. A location that has already been checked in the MultiWorld cannot be checked again by another save. Creating a new run therefore gives you a separate ETS2 progression, not a new Archipelago session.
+
 ## Development
 
 The project is developed using the following technologies:
@@ -437,9 +461,6 @@ The project is developed using the following technologies:
 | Archipelago World       | Python                 |
 | ETS2 Integration Plugin | C++                    |
 | Game integration        | SPF 1.2.9              |
-| Randomizer framework    | Archipelago            |
-| Configuration           | YAML                   |
-| Target game             | Euro Truck Simulator 2 |
 
 The APWorld handles world generation and progression logic, while the SPF-based plugin provides the connection to the actual game.
 

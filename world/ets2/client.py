@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -42,7 +43,7 @@ from .config import (
 
 
 class DurableStateStore:
-    """Small atomic JSON store for item cursor, pending checks, and goal state."""
+    """Atomic store separating room-wide AP state from individual ETS2 runs."""
 
     def __init__(self) -> None:
         if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
@@ -50,7 +51,7 @@ class DurableStateStore:
         else:
             base = Path.home() / ".archipelago"
         self.path = base / STATE_DIRECTORY_NAME / STATE_FILE_NAME
-        self.data: dict[str, Any] = {"version": 1, "sessions": {}}
+        self.data: dict[str, Any] = {"version": 2, "sessions": {}}
         self._load()
 
     def _load(self) -> None:
@@ -63,22 +64,94 @@ class DurableStateStore:
             logger.warning("Could not load ETS2 client state (%s); starting with an empty state", exc)
 
     def save(self) -> None:
+        self.data["version"] = 2
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(self.path.suffix + ".tmp")
         temporary.write_text(json.dumps(self.data, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(temporary, self.path)
 
     def get_session(self, key: str) -> dict[str, Any]:
+        """Get room-wide progress and migrate the old single-run format."""
         sessions = self.data.setdefault("sessions", {})
-        session = sessions.setdefault(key, {
-            "next_item_index": 0,
-            "pending_location_ids": [],
-            "goal_complete": False,
+        session = sessions.setdefault(key, {})
+
+        # Version 1 stored the item cursor directly on the session. Preserve it
+        # in the Default run so existing installations resume without losing
+        # their Python-side cursor or their matching SPF state file.
+        legacy_cursor = session.pop("next_item_index", 0)
+        runs = session.setdefault("runs", {})
+        if not isinstance(runs, dict):
+            runs = {}
+            session["runs"] = runs
+
+        default_run = runs.setdefault("default", {
+            "name": "Default",
+            "next_item_index": legacy_cursor,
         })
-        session.setdefault("next_item_index", 0)
+        if not isinstance(default_run, dict):
+            default_run = {"name": "Default", "next_item_index": legacy_cursor}
+            runs["default"] = default_run
+        default_run.setdefault("name", "Default")
+        default_run.setdefault("next_item_index", legacy_cursor)
+
         session.setdefault("pending_location_ids", [])
         session.setdefault("goal_complete", False)
+        active_run_id = session.get("active_run_id", "default")
+        if not isinstance(active_run_id, str) or active_run_id not in runs:
+            active_run_id = "default"
+        session["active_run_id"] = active_run_id
+
+        # Normalize cursors in case a previous write was interrupted or the
+        # state file contains an older/incomplete run entry.
+        for run_id, run in list(runs.items()):
+            if not isinstance(run, dict):
+                runs[run_id] = {"name": str(run_id), "next_item_index": 0}
+                continue
+            run.setdefault("name", "Default" if run_id == "default" else str(run_id))
+            try:
+                run["next_item_index"] = max(0, int(run.get("next_item_index", 0)))
+            except (TypeError, ValueError):
+                run["next_item_index"] = 0
+
+        self.data["version"] = 2
         return session
+
+    def get_run(self, session: dict[str, Any], run_id: str) -> dict[str, Any]:
+        runs = session.setdefault("runs", {})
+        run = runs.setdefault(run_id, {
+            "name": "Default" if run_id == "default" else run_id,
+            "next_item_index": 0,
+        })
+        if not isinstance(run, dict):
+            run = {"name": str(run_id), "next_item_index": 0}
+            runs[run_id] = run
+        run.setdefault("name", "Default" if run_id == "default" else run_id)
+        try:
+            run["next_item_index"] = max(0, int(run.get("next_item_index", 0)))
+        except (TypeError, ValueError):
+            run["next_item_index"] = 0
+        return run
+
+    def create_run(self, session: dict[str, Any], name: str = "") -> str:
+        runs = session.setdefault("runs", {})
+        run_id = f"run-{uuid.uuid4().hex[:12]}"
+        while run_id in runs:
+            run_id = f"run-{uuid.uuid4().hex[:12]}"
+
+        clean_name = " ".join(str(name).split()).strip()[:40]
+        if not clean_name:
+            clean_name = f"Run {len(runs) + 1}"
+
+        runs[run_id] = {"name": clean_name, "next_item_index": 0}
+        session["active_run_id"] = run_id
+        self.save()
+        return run_id
+
+    def select_run(self, session: dict[str, Any], run_id: str) -> dict[str, Any]:
+        if run_id not in session.setdefault("runs", {}):
+            raise KeyError(f"Unknown ETS2 run: {run_id}")
+        session["active_run_id"] = run_id
+        return self.get_run(session, run_id)
 
 
 class ETS2CommandProcessor(ClientCommandProcessor):
@@ -201,10 +274,60 @@ class ETS2CommandProcessor(ClientCommandProcessor):
         """Show the persisted ETS2 item/check synchronization state."""
         ctx: ETS2Context = self.ctx
         state = ctx.session_state or {}
-        self.output(f"Archipelago session: {ctx.session_id or 'not connected'}")
-        self.output(f"Next item index to apply: {state.get('next_item_index', 0)}")
+        run_state = ctx.run_state or {}
+        self.output(f"Archipelago session: {ctx.base_session_id or 'not connected'}")
+        self.output(f"ETS2 run: {ctx.run_id or 'not selected'}")
+        self.output(f"SPF state key: {ctx.session_id or 'not selected'}")
+        self.output(f"Next item index for this run: {run_state.get('next_item_index', 0)}")
         self.output(f"Pending local location checks: {len(state.get('pending_location_ids', []))}")
-        self.output(f"Goal complete: {bool(state.get('goal_complete', False))}")
+        self.output(f"Goal complete for this Archipelago slot: {bool(state.get('goal_complete', False))}")
+        return True
+
+    def _cmd_ets2run(self, action: str = "", value: str = "") -> bool:
+        """List, create, or select a local ETS2 run for the current AP slot."""
+        ctx: ETS2Context = self.ctx
+        if not ctx.session_state or not ctx.session_key:
+            self.output("Connect to your Archipelago slot before managing ETS2 runs.")
+            return True
+
+        runs = ctx.session_state.get("runs", {})
+        action = action.strip().lower()
+
+        if not action or action == "list":
+            current_id = ctx.run_id or "default"
+            current = runs.get(current_id, {})
+            self.output(f"Current ETS2 run: {current.get('name', current_id)} ({current_id})")
+            self.output("Available runs:")
+            for run_id, run in runs.items():
+                marker = "*" if run_id == current_id else " "
+                self.output(
+                    f" {marker} {run.get('name', run_id)} | id={run_id} | "
+                    f"items={run.get('next_item_index', 0)}"
+                )
+            self.output("Usage: /ets2run new [name]  |  /ets2run use <run_id>")
+            return True
+
+        if action == "new":
+            self.output("Creating a new local run and replaying the items already received by this Archipelago slot.")
+            self.output("Load the intended fresh ETS2 profile before using this command.")
+            self.output("Already checked Archipelago locations and room goal status will NOT be reset.")
+            ctx._schedule(ctx.create_new_run(value), "create ETS2 run")
+            return True
+
+        if action in ("use", "resume", "select"):
+            run_id = value.strip()
+            if not run_id:
+                self.output("Usage: /ets2run use <run_id>")
+                return True
+            if run_id not in runs:
+                self.output(f"Unknown run id: {run_id}")
+                self.output("Use /ets2run to list available runs.")
+                return True
+            ctx._schedule(ctx.select_run(run_id), "select ETS2 run")
+            self.output(f"Switching to ETS2 run {run_id}.")
+            return True
+
+        self.output("Usage: /ets2run [list | new [name] | use <run_id>]")
         return True
 
 
@@ -218,9 +341,14 @@ class ETS2Context(CommonContext):
         super().__init__(server_address, password)
         self.bridge = LocalBridge(self)
         self.state_store = DurableStateStore()
+        # session_id is the ID sent to SPF. Default keeps the legacy ID;
+        # other runs use <base>_run_<hash> so C++ stores each run separately.
         self.session_id: str | None = None
+        self.base_session_id: str | None = None
         self.session_key: str | None = None
         self.session_state: dict[str, Any] | None = None
+        self.run_id: str | None = None
+        self.run_state: dict[str, Any] | None = None
         self.city_discovery_radius = 1000
         self.delivery_location_count = 2
         self.level_location_count = 36
@@ -231,8 +359,12 @@ class ETS2Context(CommonContext):
         self.delivery_cities_goal_randomized = False
         self.delivery_cities_goal_cities: list[str] = []
 
-        self._item_queue: asyncio.Queue[tuple[str, int, NetworkItem]] = asyncio.Queue()
-        self._item_buffer: dict[tuple[str, int], NetworkItem] = {}
+        self._item_queue: asyncio.Queue[tuple[str, str, str, int, NetworkItem, bool]] = asyncio.Queue()
+        self._item_buffer: dict[tuple[str, str, int], tuple[NetworkItem, bool]] = {}
+        # Every item already in the room when a run is activated is replayed silently.
+        self._run_replay_through_index = 0
+        self._received_items_initial_sync = False
+        self._run_lock = asyncio.Lock()
         self._item_worker_task: asyncio.Task[None] | None = None
         self._slot_status_monitor_task: asyncio.Task[None] | None = None
 
@@ -299,6 +431,21 @@ class ETS2Context(CommonContext):
         plain = f"{seed}|{team}|{slot}"
         digest = hashlib.sha256(plain.encode("utf-8")).hexdigest()[:24]
         return plain, digest
+
+    @staticmethod
+    def _make_run_session_id(base_session_id: str, run_id: str) -> str:
+        """Build the SPF storage key while keeping a detectable room prefix.
+
+        The Default run intentionally retains the historical 24-character ID,
+        so existing plugin_state_<session_id>.ini files remain usable. A new
+        local run is encoded as <base_id>_run_<12 hex chars>. PluginState.cpp
+        uses that suffix only to identify runs belonging to the same AP room
+        when it transfers unacknowledged location checks between run files.
+        """
+        if run_id == "default":
+            return base_session_id
+        suffix = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:12]
+        return f"{base_session_id}_run_{suffix}"
 
     def on_package(self, cmd: str, args: dict) -> None:
         """Called by CommonClient after its built-in packet processing."""
@@ -424,13 +571,19 @@ class ETS2Context(CommonContext):
             # Clear any previous connection identity before binding this slot.
             # This prevents queued items from a previous server/seed being applied
             # while the new Connected packet is being processed.
+            if self.session_id:
+                self.bridge.cancel_pending_items_for_session(self.session_id)
+
             self.session_id = None
+            self.base_session_id = None
             self.session_key = None
             self.session_state = None
+            self.run_id = None
+            self.run_state = None
             self._item_buffer.clear()
 
             try:
-                plain_identity, session_id = self._make_session_identity()
+                plain_identity, base_session_id = self._make_session_identity()
             except (RuntimeError, TypeError, ValueError) as exc:
                 logger.error(
                     "[ETS2 SESSION] Cannot establish a unique seed identity; "
@@ -442,35 +595,44 @@ class ETS2Context(CommonContext):
                 )
                 return
 
-            self.session_id = session_id
+            self.base_session_id = base_session_id
             self.session_key = plain_identity
             self.session_state = self.state_store.get_session(plain_identity)
+            self.run_id = str(self.session_state["active_run_id"])
+            self.run_state = self.state_store.get_run(self.session_state, self.run_id)
+            self.session_id = self._make_run_session_id(base_session_id, self.run_id)
+            # The first ReceivedItems packet following Connected is the room's initial history sync; apply it silently.
+            self._run_replay_through_index = len(self.items_received)
+            self._received_items_initial_sync = True
+            self.state_store.save()
             self.finished_game = bool(self.session_state.get("goal_complete", False))
 
             logger.info(
                 "[ETS2 SESSION] Identity established | seed=%s | team=%s | slot=%s | "
-                "session_key=%s | session_id=%s | next_item_index=%s",
+                "room_session=%s | spf_session=%s | run_id=%s | run_name=%s | next_item_index=%s",
                 self.server_seed_name,
                 self.team,
                 self.slot,
                 plain_identity,
-                session_id,
-                self.session_state.get("next_item_index", 0),
+                self.session_id,
+                self.run_id,
+                self.run_state.get("name", self.run_id),
+                self.run_state.get("next_item_index", 0),
             )
 
             # Explicitly announce that the Archipelago slot/session is ready.
             logger.info("[AP SESSION] Connected to Archipelago slot")
 
-            # Restore locally detected checks before flushing them. This is what
-            # lets a check survive an Archipelago disconnect or client restart.
+            # Restore locally detected checks before flushing them. These are
+            # room-wide and therefore remain shared by every local ETS2 run.
             self.locations_checked.update(
                 int(value) for value in self.session_state.get("pending_location_ids", [])
             )
             self._remove_server_confirmed_pending(args.get("checked_locations", []))
             self._schedule(self._flush_pending_locations(), "flush ETS2 pending locations")
 
-            # Send the resolved Archipelago slot settings to the SPF plugin.
-            # This is scheduled after the session identity has been initialized.
+            # Send the selected run's SPF identity. LocalBridge uses session_id,
+            # which now identifies the run-specific C++ state file.
             self._schedule(
                 self.bridge.send_settings(),
                 "send ETS2 slot settings",
@@ -572,9 +734,12 @@ class ETS2Context(CommonContext):
             )
             return
 
-        if not self.session_key or not self.session_id or self.session_state is None:
+        if (
+            not self.session_key or not self.session_id or self.session_state is None
+            or not self.run_id or self.run_state is None
+        ):
             logger.error(
-                "[AP ITEM] ReceivedItems arrived without an established ETS2 session; "
+                "[AP ITEM] ReceivedItems arrived without an established ETS2 session/run; "
                 "requesting resynchronization | packet_index=%s | count=%s | seed=%r | team=%r | slot=%r",
                 start_index,
                 len(raw_items),
@@ -586,11 +751,24 @@ class ETS2Context(CommonContext):
             # appended. Sync asks the server to replay the authoritative list.
             self._schedule(
                 self.send_msgs([{"cmd": "Sync"}]),
-                "resync ETS2 received items without session",
+                "resync ETS2 received items without session/run",
             )
             return
 
-        next_index = int(self.session_state.get("next_item_index", 0))
+        run_id = self.run_id
+        run_session_id = self.session_id
+        initial_history_packet = self._received_items_initial_sync
+        if initial_history_packet:
+            self._received_items_initial_sync = False
+            # CommonClient has already appended this packet to items_received.
+            # Treat the whole currently-known list as historical on first sync.
+            self._run_replay_through_index = max(
+                self._run_replay_through_index,
+                len(self.items_received),
+                start_index + len(raw_items),
+            )
+        replay_through_index = self._run_replay_through_index
+        next_index = int(self.run_state.get("next_item_index", 0))
 
         # CommonClient validates ReceivedItems indices and updates ctx.items_received
         # before invoking on_package. Compare the decoded entries to ensure that
@@ -621,8 +799,10 @@ class ETS2Context(CommonContext):
                 )
                 return
 
-            self._item_queue.put_nowait((self.session_key, item_index, accepted))
-
+            # Items whose room indexes predate the active run are history replay, not
+            # newly received rewards. Keep their game notifications silent.
+            notify = (not initial_history_packet) and item_index >= replay_through_index
+            self._item_queue.put_nowait((self.session_key, run_id, run_session_id, item_index, accepted, notify))
 
         if self._item_worker_task is None or self._item_worker_task.done():
             self._item_worker_task = asyncio.create_task(self._item_worker(), name="ETS2 received item worker")
@@ -670,8 +850,8 @@ class ETS2Context(CommonContext):
             source_location_id = 0
 
         if source_location_id <= 0:
-            # Archipelago uses location 0 for source-less / starting inventory items.
-            source_location_name = "Inventaire initial / sans location"
+            # Archipelago uses location 0 for source-less / starting-inventory items.
+            source_location_name = "Starting inventory"
         elif source_game:
             try:
                 game_locations = self.location_names.get(source_game, {})
@@ -685,39 +865,74 @@ class ETS2Context(CommonContext):
 
     async def _item_worker(self) -> None:
         while not self.exit_event.is_set():
-            session_key, index, item = await self._item_queue.get()
+            session_key, run_id, run_session_id, index, item, notify = await self._item_queue.get()
             try:
-                # Never grant an item from a different seed/slot into the active game.
-                if session_key != self.session_key or not self.session_state or not self.session_id:
+                # Queue entries are bound to both the AP slot and the local run.
+                # Ignore stale packets after the player changes run or seed.
+                if (
+                    session_key != self.session_key
+                    or run_id != self.run_id
+                    or run_session_id != self.session_id
+                    or not self.session_state
+                ):
                     continue
 
-                next_index = int(self.session_state.get("next_item_index", 0))
+                run_state = self.state_store.get_run(self.session_state, run_id)
+                next_index = int(run_state.get("next_item_index", 0))
                 if index < next_index:
                     # Duplicate retransmission of an item already acknowledged.
                     continue
 
-                buffer_key = (session_key, index)
-                self._item_buffer[buffer_key] = item
+                buffer_key = (session_key, run_id, index)
+                # A replay copy must win over a duplicate packet marked as new.
+                previous = self._item_buffer.get(buffer_key)
+                if previous is None:
+                    self._item_buffer[buffer_key] = (item, notify)
+                elif not notify and previous[1]:
+                    self._item_buffer[buffer_key] = (item, False)
 
-                while self.session_key == session_key and self.session_state is not None:
-                    next_index = int(self.session_state.get("next_item_index", 0))
-                    expected_item = self._item_buffer.pop((session_key, next_index), None)
-                    if expected_item is None:
+                while (
+                    self.session_key == session_key
+                    and self.run_id == run_id
+                    and self.session_id == run_session_id
+                    and self.session_state is not None
+                ):
+                    next_index = int(run_state.get("next_item_index", 0))
+                    expected_entry = self._item_buffer.pop((session_key, run_id, next_index), None)
+                    if expected_entry is None:
                         if index > next_index:
                             logger.warning(
-                                "Item index gap: received %s but waiting for %s; requesting item resync",
+                                "Item index gap for run %s: received %s but waiting for %s; requesting item resync",
+                                run_id,
                                 index,
                                 next_index,
                             )
                             await self.send_msgs([{"cmd": "Sync"}])
                         break
 
-                    await self._apply_received_item(next_index, expected_item)
+                    expected_item, notify_item = expected_entry
+                    await self._apply_received_item(
+                        next_index,
+                        expected_item,
+                        run_id=run_id,
+                        run_session_id=run_session_id,
+                        run_state=run_state,
+                        notify=notify_item,
+                    )
             finally:
                 self._item_queue.task_done()
 
-    async def _apply_received_item(self, index: int, item: NetworkItem) -> None:
-        if not self.session_state or not self.session_id:
+    async def _apply_received_item(
+        self,
+        index: int,
+        item: NetworkItem,
+        *,
+        run_id: str,
+        run_session_id: str,
+        run_state: dict[str, Any],
+        notify: bool,
+    ) -> None:
+        if not self.session_state or not self.base_session_id:
             logger.error(
                 "[AP ITEM] Cannot apply item because the ETS2 session is not initialized | index=%s",
                 index,
@@ -741,10 +956,11 @@ class ETS2Context(CommonContext):
             logger.error(
                 "[AP ITEM] No ITEM_KIND_BY_NAME mapping for received ETS2 item; "
                 "item is NOT acknowledged and the cursor is NOT advanced | "
-                "item_id=%s | item_name=%r | session_id=%s | index=%s",
+                "item_id=%s | item_name=%r | session_id=%s | run_id=%s | index=%s",
                 int(item.item),
                 item_name,
-                self.session_id,
+                run_session_id,
+                run_id,
                 index,
             )
             await self.send_msgs([{"cmd": "Sync"}])
@@ -754,7 +970,7 @@ class ETS2Context(CommonContext):
         payload = {
             "type": "received_item",
             "protocol": 1,
-            "session_id": self.session_id,
+            "session_id": run_session_id,
             "index": index,
             "item_id": int(item.item),
             "item_name": item_name,
@@ -764,16 +980,103 @@ class ETS2Context(CommonContext):
             "source_player_name": source_player_name,
             "source_location_name": source_location_name,
             "flags": int(item.flags),
+            # Historical room items still grant their reward to a new local save,
+            # but must not replay old on-screen notifications.
+            "notify": bool(notify),
         }
 
-        # The cursor advances only after the SPF plugin acknowledges that it
-        # has durably processed this exact (session_id, index) pair. On a bridge
-        # disconnect or process restart the item is replayed, never silently lost.
-        await self.bridge.send_item_and_wait(payload)
+        # The SPF cursor is stored separately for each run-specific session_id.
+        # It is therefore safe to replay this room's full item history into a
+        # newly created local ETS2 run without changing the AP room cursor.
+        acknowledged = await self.bridge.send_item_and_wait(payload)
+        if not acknowledged:
+            logger.info(
+                "[AP ITEM] Item send cancelled because its local run is no longer active | run_id=%s | index=%s",
+                run_id,
+                index,
+            )
+            return
 
-        self.session_state["next_item_index"] = index + 1
+        # The ACK may arrive just as the player switches runs. Persist the cursor
+        # in the dictionary belonging to the original run, never the active run.
+        run_state["next_item_index"] = index + 1
         self.state_store.save()
 
+    async def create_new_run(self, name: str = "") -> str:
+        if not self.session_state or not self.base_session_id or not self.session_key:
+            raise RuntimeError("Connect to an Archipelago slot before creating an ETS2 run.")
+
+        async with self._run_lock:
+            run_id = self.state_store.create_run(self.session_state, name)
+            await self._activate_run_locked(run_id)
+
+        logger.info(
+            "[ETS2 RUN] Created new local run | run_id=%s | name=%s",
+            run_id,
+            self.run_state.get("name", run_id) if self.run_state else run_id,
+        )
+        return run_id
+
+    async def select_run(self, run_id: str) -> None:
+        if not self.session_state or not self.base_session_id or not self.session_key:
+            raise RuntimeError("Connect to an Archipelago slot before selecting an ETS2 run.")
+
+        async with self._run_lock:
+            self.state_store.select_run(self.session_state, run_id)
+            await self._activate_run_locked(run_id)
+
+    async def _activate_run_locked(self, run_id: str) -> None:
+        if not self.session_state or not self.base_session_id or not self.session_key:
+            raise RuntimeError("The Archipelago slot identity is not initialized.")
+
+        previous_session_id = self.session_id
+        self.run_id = run_id
+        self.run_state = self.state_store.get_run(self.session_state, run_id)
+        self.session_id = self._make_run_session_id(self.base_session_id, run_id)
+        self._item_buffer.clear()
+
+        # Freeze the room item history before yielding to the bridge. All entries
+        # in this snapshot are replayed into the selected local save silently.
+        replay_items = list(self.items_received)
+        self._run_replay_through_index = len(replay_items)
+        self._received_items_initial_sync = False
+
+        if previous_session_id and previous_session_id != self.session_id:
+            self.bridge.cancel_pending_items_for_session(previous_session_id)
+
+        self.state_store.save()
+
+        logger.info(
+            "[ETS2 RUN] Active local run changed | run_id=%s | name=%s | spf_session=%s | next_item_index=%s",
+            run_id,
+            self.run_state.get("name", run_id),
+            self.session_id,
+            self.run_state.get("next_item_index", 0),
+        )
+
+        # LocalBridge sends session_id in settings. The SPF plugin loads the
+        # corresponding run-specific state file before replayed items arrive.
+        await self.bridge.send_settings()
+
+        # Reapply the AP room's authoritative ReceivedItems history to this run.
+        # Pending location IDs and goal status remain room-wide and are not reset.
+        next_index = int(self.run_state.get("next_item_index", 0))
+        for index, item in enumerate(replay_items):
+            if index >= next_index:
+                self._item_queue.put_nowait((
+                    self.session_key,
+                    run_id,
+                    self.session_id,
+                    index,
+                    item,
+                    False,  # Existing room history is always replayed silently.
+                ))
+
+        if self._item_worker_task is None or self._item_worker_task.done():
+            self._item_worker_task = asyncio.create_task(
+                self._item_worker(),
+                name="ETS2 received item worker",
+            )
 
     def _location_name_to_id(self, name: str) -> int:
         if not isinstance(name, str) or not name.strip():
@@ -814,7 +1117,6 @@ class ETS2Context(CommonContext):
             location_id = self._location_name_to_id(message.get("location_name"))
 
         pending = set(int(value) for value in self.session_state.get("pending_location_ids", []))
-        already_pending = location_id in pending
         already_checked = location_id in self.checked_locations
 
         if not already_checked:
@@ -826,8 +1128,8 @@ class ETS2Context(CommonContext):
             if self.is_archipelago_connected:
                 await self.check_locations([location_id])
 
-        # A duplicate is still an accepted, idempotent event: acknowledge it
-        # to SPF so the plugin does not keep retrying the same event forever.
+        # Duplicate checks are accepted: a fresh local run must not be able to
+        # award a second copy of an already checked room location.
         return True, location_id
 
     def _remove_server_confirmed_pending(self, location_ids: Iterable[int]) -> None:
