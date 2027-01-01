@@ -82,15 +82,18 @@ There are six upgrade items for each of the following six ETS2 categories:
 Each category has six upgrades, for a total of **36 skill upgrade items**.
 
 Archipelago skill upgrades are prepared automatically when the corresponding items are received. However, ETS2 still requires the player to open the native Skills screen to apply the pending upgrades.
+<img width="1716" height="957" alt="Screenshot 2027-01-01 131705" src="https://github.com/user-attachments/assets/7764a25f-e8eb-4d27-b774-2f8795d2af3a" />
+
 
 You can open the Skills screen in either of the following ways:
 
 - **When levelling up:** open the skill selection screen from the level-up prompt.
 - **From the pause menu:** open the **Profile** tab in the top-left corner, then select **Skills**.
+<img width="1847" height="1063" alt="Screenshot 2027-01-01 145329" src="https://github.com/user-attachments/assets/1cde7024-aab5-4f77-b25b-f1d8c460117b" />
+
 
 **Current limitation:** you must reach **Level 1** before applying any skill upgrades. Skill application is blocked until the player has reached Level 1. Once you have reached Level 1, use either method above to open the Skills screen and apply the pending Archipelago upgrades.
-
-<img width="1829" height="1070" alt="Screenshot 2026-12-27 120233" src="https://github.com/user-attachments/assets/e8569f8d-90d2-4184-9771-8eca07b816cc" />
+<img width="1859" height="1063" alt="Screenshot 2027-01-01 145341" src="https://github.com/user-attachments/assets/4e1ddf76-54f0-40e4-b5be-06046c01b36d" />
 
 
 #### Filler Items
