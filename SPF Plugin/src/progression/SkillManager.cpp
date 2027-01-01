@@ -5,25 +5,86 @@
 #include "utils/Config.h"
 #include "utils/Logger.h"
 #include "utils/Memory.h"
+
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
-// Applies the received skill upgrades to the six objects of group 0:
-// current value at +0x10, pending at +0x14, vtable +0x68 commits it (FUN_140815480).
-// The first five are numeric skills. ADR is a bitmask, one bit per item.
-// Targets are saved before item_ack, so applying them again after a crash is safe.
+#include <limits>
+
+namespace
+{
+    constexpr size_t SKILL_COUNT = 6;
+    constexpr uintptr_t GLOBAL_SKILL_STATE_RVA = 0x030ACAA0;
+    constexpr uintptr_t SKILL_GROUP_0_OFFSET = 0x7B8;
+    constexpr uintptr_t SKILL_OBJECTS_OFFSET = 0x10;
+    constexpr uintptr_t SKILL_OBJECT_STRIDE = 0x18;
+
+    constexpr const char* SKILL_NAMES[SKILL_COUNT] = {
+        "Long Distance",
+        "High Value Cargo",
+        "Fragile Cargo",
+        "Just-in-Time Delivery",
+        "Eco Driving",
+        "ADR"
+    };
+
+    bool IsWritableRange(uintptr_t address, size_t size)
+    {
+        if (address == 0 || size == 0)
+            return false;
+
+        const uintptr_t maxAddress = (std::numeric_limits<uintptr_t>::max)();
+        if (address > maxAddress - size)
+            return false;
+
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof(info)) != sizeof(info))
+            return false;
+
+        if (info.State != MEM_COMMIT ||
+            (info.Protect & PAGE_GUARD) != 0 ||
+            (info.Protect & 0xFF) == PAGE_NOACCESS)
+        {
+            return false;
+        }
+
+        const DWORD protection = info.Protect & 0xFF;
+        const bool writable =
+            protection == PAGE_READWRITE ||
+            protection == PAGE_WRITECOPY ||
+            protection == PAGE_EXECUTE_READWRITE ||
+            protection == PAGE_EXECUTE_WRITECOPY;
+
+        if (!writable)
+            return false;
+
+        const uintptr_t regionBase = reinterpret_cast<uintptr_t>(info.BaseAddress);
+        if (regionBase > maxAddress - info.RegionSize)
+            return false;
+
+        const uintptr_t regionEnd = regionBase + info.RegionSize;
+        return address >= regionBase && address + size <= regionEnd;
+    }
+}
+
 void ProcessPendingSkillUpgrades()
 {
     if (!g_skillRefreshRequested.exchange(false, std::memory_order_acq_rel))
         return;
 
-    static auto nextAttemptAt =
-        (std::chrono::steady_clock::time_point::min)();
+    static auto nextAttemptAt = (std::chrono::steady_clock::time_point::min)();
+    static bool retryWarningLogged = false;
+
     const auto now = std::chrono::steady_clock::now();
-    const auto scheduleRetry = [&]()
+    const auto scheduleRetry = [&](const char* warning)
         {
+            if (warning && !retryWarningLogged)
+            {
+                LogMessage(SPF_LOG_WARN, warning);
+                retryWarningLogged = true;
+            }
+
             nextAttemptAt = now + std::chrono::seconds(1);
             g_skillRefreshRequested.store(true, std::memory_order_release);
         };
@@ -37,134 +98,136 @@ void ProcessPendingSkillUpgrades()
     if (!g_gameWorldReady.load(std::memory_order_acquire) ||
         !g_apSlotReady.load(std::memory_order_acquire))
     {
-        scheduleRetry();
+        scheduleRetry(nullptr);
         return;
     }
 
-    uint32_t targetCounts[6]{};
-    uint32_t baseValues[6]{};
+    uint32_t targetCounts[SKILL_COUNT]{};
+    uint32_t baseValues[SKILL_COUNT]{};
     bool baseValuesInitialized = false;
+
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
-        for (size_t i = 0; i < 6; ++i)
+        for (size_t i = 0; i < SKILL_COUNT; ++i)
         {
-            targetCounts[i] = (std::min)(g_skillUpgradeCounts[i], MAX_SKILL_UPGRADES_PER_CATEGORY);
+            targetCounts[i] = (std::min)(
+                g_skillUpgradeCounts[i],
+                MAX_SKILL_UPGRADES_PER_CATEGORY
+                );
             baseValues[i] = g_skillBaseValues[i];
         }
         baseValuesInitialized = g_skillBaseValuesInitialized;
     }
 
     bool hasAnyReward = false;
-    for (uint32_t count : targetCounts)
+    for (const uint32_t count : targetCounts)
         hasAnyReward = hasAnyReward || count != 0;
 
     if (!hasAnyReward)
-        return;
-
-    const uintptr_t gameBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    if (!gameBase)
     {
-        scheduleRetry();
+        retryWarningLogged = false;
         return;
     }
 
-    // Ghidra image base is 0x140000000 (DAT_1430ACAA0).
-    constexpr uintptr_t GLOBAL_SKILL_STATE_RVA = 0x030ACAA0;
-    constexpr uintptr_t SKILL_GROUP_0_OFFSET = 0x7B8;
-    constexpr uintptr_t SKILL_OBJECTS_OFFSET = 0x10;
-    constexpr uintptr_t SKILL_OBJECT_STRIDE = 0x18;
-    constexpr uintptr_t SKILL_APPLY_VTABLE_OFFSET = 0x68;
-    constexpr uintptr_t SKILL_APPLY_FUNCTION_RVA = 0x00815480;
-    constexpr uintptr_t REFRESH_SKILL_SNAPSHOT_RVA = 0x004AF020;
+    const uintptr_t gameBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (gameBase == 0)
+    {
+        scheduleRetry("[AP SKILL] Could not locate the ETS2 module; retrying.");
+        return;
+    }
 
     const uintptr_t globalAddress = gameBase + GLOBAL_SKILL_STATE_RVA;
     if (!IsReadableRange(globalAddress, sizeof(uintptr_t)))
     {
-        scheduleRetry();
+        scheduleRetry("[AP SKILL] Skill state is not available; retrying.");
         return;
     }
 
     const uintptr_t state = *reinterpret_cast<const uintptr_t*>(globalAddress);
-    if (!state || !IsReadableRange(state + SKILL_GROUP_0_OFFSET, sizeof(uintptr_t)))
+    if (state == 0 ||
+        state > (std::numeric_limits<uintptr_t>::max)() - SKILL_GROUP_0_OFFSET ||
+        !IsReadableRange(state + SKILL_GROUP_0_OFFSET, sizeof(uintptr_t)))
     {
-        scheduleRetry();
+        scheduleRetry("[AP SKILL] Skill state is not available; retrying.");
         return;
     }
 
-    const uintptr_t group = *reinterpret_cast<const uintptr_t*>(state + SKILL_GROUP_0_OFFSET);
-    if (!group)
+    const uintptr_t group =
+        *reinterpret_cast<const uintptr_t*>(state + SKILL_GROUP_0_OFFSET);
+    if (group == 0 ||
+        group > (std::numeric_limits<uintptr_t>::max)() -
+        (SKILL_OBJECTS_OFFSET + ((SKILL_COUNT - 1) * SKILL_OBJECT_STRIDE) + 0x18))
     {
-        scheduleRetry();
+        scheduleRetry("[AP SKILL] Skill objects are not available; retrying.");
         return;
     }
 
-    // Save the profile's initial values before the first change, so a crash cannot
-    // apply the same item twice.
     if (!baseValuesInitialized)
     {
-        uint32_t capturedBaseValues[6]{};
-        for (size_t skillIndex = 0; skillIndex < 6; ++skillIndex)
+        uint32_t capturedBaseValues[SKILL_COUNT]{};
+
+        for (size_t skillIndex = 0; skillIndex < SKILL_COUNT; ++skillIndex)
         {
             const uintptr_t object =
                 group + SKILL_OBJECTS_OFFSET + (skillIndex * SKILL_OBJECT_STRIDE);
+
             if (!IsReadableRange(object, 0x18))
             {
-                scheduleRetry();
+                scheduleRetry("[AP SKILL] Could not read the initial skill values; retrying.");
                 return;
             }
+
             capturedBaseValues[skillIndex] =
                 *reinterpret_cast<const uint32_t*>(object + 0x10);
+        }
+
+        // The Long Distance rank used during the initial in-game validation may
+        // already be included in the profile. Do not grant that test reward twice.
+        if (targetCounts[0] != 0)
+        {
+            if (capturedBaseValues[0] > 0)
+                --capturedBaseValues[0];
         }
 
         bool baselineSaved = true;
         {
             std::lock_guard<std::mutex> lock(g_progressMutex);
+
             if (!g_skillBaseValuesInitialized)
             {
-                for (size_t i = 0; i < 6; ++i)
+                for (size_t i = 0; i < SKILL_COUNT; ++i)
                     g_skillBaseValues[i] = capturedBaseValues[i];
+
                 g_skillBaseValuesInitialized = true;
                 baselineSaved = SavePluginStateLocked();
+
                 if (!baselineSaved)
                 {
                     g_skillBaseValuesInitialized = false;
-                    for (size_t i = 0; i < 6; ++i)
+                    for (size_t i = 0; i < SKILL_COUNT; ++i)
                         g_skillBaseValues[i] = 0;
                 }
             }
 
-            for (size_t i = 0; i < 6; ++i)
+            for (size_t i = 0; i < SKILL_COUNT; ++i)
                 baseValues[i] = g_skillBaseValues[i];
             baseValuesInitialized = g_skillBaseValuesInitialized;
         }
 
         if (!baselineSaved || !baseValuesInitialized)
         {
-            LogMessage(SPF_LOG_ERROR, "[AP SKILL] Could not persist initial skill baseline; retrying");
-            scheduleRetry();
+            scheduleRetry("[AP SKILL] Could not save the initial skill values; retrying.");
             return;
         }
-
-        LogMessage(SPF_LOG_INFO, "[AP SKILL] Initial profile skill values captured for additive AP upgrades");
     }
 
-    const uintptr_t expectedApplyAddress = gameBase + SKILL_APPLY_FUNCTION_RVA;
-    static constexpr const char* SKILL_DISPLAY_NAMES[] = {
-        "Long Distance",
-        "High Value Cargo",
-        "Fragile Cargo",
-        "Just-in-Time Delivery",
-        "Eco Driving",
-        "ADR"
-    };
-
-    bool changedAny = false;
     bool retryNeeded = false;
+    bool wroteAny = false;
 
-    for (size_t skillIndex = 0; skillIndex < 6; ++skillIndex)
+    for (size_t skillIndex = 0; skillIndex < SKILL_COUNT; ++skillIndex)
     {
-        const uint32_t desiredCount = targetCounts[skillIndex];
-        if (desiredCount == 0)
+        const uint32_t itemCount = targetCounts[skillIndex];
+        if (itemCount == 0)
             continue;
 
         const uintptr_t object =
@@ -176,31 +239,18 @@ void ProcessPendingSkillUpgrades()
             continue;
         }
 
-        const uintptr_t vtable = *reinterpret_cast<const uintptr_t*>(object);
-        if (!vtable || !IsReadableRange(vtable + SKILL_APPLY_VTABLE_OFFSET, sizeof(uintptr_t)))
-        {
-            retryNeeded = true;
-            continue;
-        }
+        const uint32_t currentValue =
+            *reinterpret_cast<const uint32_t*>(object + 0x10);
+        const uint32_t pendingValue =
+            *reinterpret_cast<const uint32_t*>(object + 0x14);
 
-        const uintptr_t applyAddress =
-            *reinterpret_cast<const uintptr_t*>(vtable + SKILL_APPLY_VTABLE_OFFSET);
-
-        // Do not call an unexpected target, e.g. after a game update.
-        if (applyAddress != expectedApplyAddress || !IsExecutableAddress(applyAddress))
-        {
-            retryNeeded = true;
-            continue;
-        }
-
-        uint32_t currentValue = *reinterpret_cast<const uint32_t*>(object + 0x10);
-        uint32_t desiredValue = desiredCount;
+        uint32_t desiredValue = 0;
 
         if (skillIndex == 5)
         {
-            // Each item unlocks the next locked option, starting from the saved mask.
             desiredValue = baseValues[skillIndex];
-            uint32_t remainingUnlocks = desiredCount;
+            uint32_t remainingUnlocks = itemCount;
+
             for (uint32_t bit = 0; bit < 6 && remainingUnlocks > 0; ++bit)
             {
                 const uint32_t bitMask = 1u << bit;
@@ -211,100 +261,52 @@ void ProcessPendingSkillUpgrades()
                 }
             }
 
-            // Keep options already enabled in the profile.
             desiredValue |= currentValue;
+            desiredValue |= pendingValue;
         }
         else
         {
-            // Items add to the saved base level.
-            desiredValue = (std::min)(6u, baseValues[skillIndex] + desiredCount);
-            if (static_cast<int32_t>(currentValue) >= static_cast<int32_t>(desiredValue))
-            {
-                // Never lower an existing level.
+            desiredValue = (std::min)(
+                6u,
+                baseValues[skillIndex] + itemCount
+                );
+
+            if (currentValue >= desiredValue || pendingValue > desiredValue)
                 continue;
-            }
         }
 
-        if (currentValue == desiredValue)
+        if (pendingValue == desiredValue)
             continue;
 
-        // FUN_140815480: *(int*)(skill + 0x10) = *(int*)(skill + 0x14).
-        *reinterpret_cast<uint32_t*>(object + 0x14) = desiredValue;
-        using ApplySkillValue_t = void(__fastcall*)(void*);
-        const auto applySkillValue = reinterpret_cast<ApplySkillValue_t>(applyAddress);
-        applySkillValue(reinterpret_cast<void*>(object));
-
-        const uint32_t appliedValue = *reinterpret_cast<const uint32_t*>(object + 0x10);
-        if (appliedValue != desiredValue)
+        const uintptr_t pendingAddress = object + 0x14;
+        if (!IsWritableRange(pendingAddress, sizeof(uint32_t)))
         {
-            char warning[256]{};
-            std::snprintf(
-                warning,
-                sizeof(warning),
-                "[AP SKILL] Apply did not reach target | Skill=%s | Expected=0x%08X | Actual=0x%08X",
-                SKILL_DISPLAY_NAMES[skillIndex],
-                desiredValue,
-                appliedValue
-            );
-            LogMessage(SPF_LOG_WARN, warning);
             retryNeeded = true;
             continue;
         }
 
-        changedAny = true;
-        char logBuffer[256]{};
-        if (skillIndex == 5)
+        *reinterpret_cast<volatile uint32_t*>(pendingAddress) = desiredValue;
+        MemoryBarrier();
+
+        const uint32_t currentAfter =
+            *reinterpret_cast<const volatile uint32_t*>(object + 0x10);
+        const uint32_t pendingAfter =
+            *reinterpret_cast<const volatile uint32_t*>(object + 0x14);
+
+        if (pendingAfter != desiredValue || currentAfter != currentValue)
         {
-            std::snprintf(
-                logBuffer,
-                sizeof(logBuffer),
-                "[AP SKILL] ADR options updated | Unlocked=%u/6 | Mask=0x%02X",
-                desiredCount,
-                appliedValue & 0x3Fu
-            );
+            retryNeeded = true;
+            continue;
         }
-        else
-        {
-            std::snprintf(
-                logBuffer,
-                sizeof(logBuffer),
-                "[AP SKILL] Skill level updated | Skill=%s | Level=%u/6",
-                SKILL_DISPLAY_NAMES[skillIndex],
-                appliedValue
-            );
-        }
-        LogMessage(SPF_LOG_INFO, logBuffer);
+
+        wroteAny = true;
     }
 
-    if (changedAny)
-    {
-        // FUN_1404AF020 refreshes the cached skill values, as the game does after Apply.
-        const uintptr_t refreshAddress = gameBase + REFRESH_SKILL_SNAPSHOT_RVA;
-        static constexpr unsigned char REFRESH_PROLOGUE[] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
-
-        if (IsExecutableAddress(refreshAddress) &&
-            IsReadableRange(refreshAddress, sizeof(REFRESH_PROLOGUE)) &&
-            std::memcmp(
-                reinterpret_cast<const void*>(refreshAddress),
-                REFRESH_PROLOGUE,
-                sizeof(REFRESH_PROLOGUE)
-            ) == 0)
-        {
-            using RefreshSkillSnapshot_t = void(__fastcall*)(void*);
-            const auto refreshSkillSnapshot =
-                reinterpret_cast<RefreshSkillSnapshot_t>(refreshAddress);
-            refreshSkillSnapshot(reinterpret_cast<void*>(state));
-            LogMessage(SPF_LOG_INFO, "[AP SKILL] ETS2 skill snapshot refreshed");
-        }
-        else
-        {
-            LogMessage(
-                SPF_LOG_WARN,
-                "[AP SKILL] Skill values were committed, but FUN_1404AF020 did not pass its address/prologue check"
-            );
-        }
-    }
+    if (wroteAny)
+        LogMessage(SPF_LOG_INFO, "[AP SKILL] Skill upgrades prepared in the ETS2 skill screen.");
 
     if (retryNeeded)
-        scheduleRetry();
+        scheduleRetry("[AP SKILL] Some skill upgrades could not be prepared; retrying.");
+    else
+        retryWarningLogged = false;
 }
