@@ -465,6 +465,8 @@ Planned features and improvements include:
 - **Truck Dealership Integration:** Allow truck purchases at dealerships to trigger Archipelago checks and item exchanges.
 - **Trailer Dealership Integration:** Allow trailer purchases at dealerships to trigger Archipelago checks and item exchanges.
 - **DLC Support:** Add cities and trucks from Euro Truck Simulator 2 map and vehicle DLCs.
+- **Change screenshot on the readme with the english version of the game:** (I forgot to put my game in english when i make the screen :( )
+- **Randomize ADR Skill items:** Currently, when you receive an ADR skill, the items are always granted in a fixed order.
 
 ### Long-Term Plans
 
