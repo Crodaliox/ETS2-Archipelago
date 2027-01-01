@@ -81,7 +81,14 @@ There are six upgrade items for each of the following six ETS2 categories:
 
 Each category has six upgrades, for a total of **36 skill upgrade items**.
 
-The native plugin blocks vanilla manual skill-point allocation while its skill hooks are active. Skill progression is applied through Archipelago items.
+Archipelago skill upgrades are prepared automatically when the corresponding items are received. However, ETS2 still requires the player to open the native Skills screen to apply the pending upgrades.
+
+You can open the Skills screen in either of the following ways:
+
+- **When levelling up:** open the skill selection screen from the level-up prompt.
+- **From the pause menu:** open the **Profile** tab in the top-left corner, then select **Skills**.
+
+**Current limitation:** you must reach **Level 1** before applying any skill upgrades. Skill application is blocked until the player has reached Level 1. Once you have reached Level 1, use either method above to open the Skills screen and apply the pending Archipelago upgrades.
 
 <img width="1829" height="1070" alt="Screenshot 2026-12-27 120233" src="https://github.com/user-attachments/assets/e8569f8d-90d2-4184-9771-8eca07b816cc" />
 
